@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Engine process. The plugin starts it detached with Magpie's own Bun; `node main.mjs` works too.
 // Settings (all optional): MUSE_WEB_HOME, MUSE_WEB_ENGINE_PORT, MUSE_WEB_PROXY, MUSE_WEB_BROWSER
-// (headless | hidden | show), MUSE_WEB_CHROME, MUSE_WEB_SITE, MUSE_WEB_IDLE_MIN.
+// (headless | hidden | show), MUSE_WEB_CHROME, MUSE_WEB_SITE, MUSE_WEB_IDLE_MIN, MUSE_WEB_CDP
+// (debugging address of a fingerprint browser already open: the engine borrows it instead of
+// starting its own Chromium and never closes it).
 // MUSE_WEB_PARENT_PID is set by the plugin: the engine stops when that process exits.
 import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs"
 import path from "node:path"
@@ -52,6 +54,7 @@ const site = (env.MUSE_WEB_SITE || "https://muse.ai").replace(/\/+$/, "")
 const proxy = resolveProxy(env)
 const fetchImpl = proxiedFetch(proxy)
 const executable = findBrowser(env)
+const attach = String(env.MUSE_WEB_CDP || "").trim()
 const mode = ["headless", "hidden", "show"].includes(env.MUSE_WEB_BROWSER) ? env.MUSE_WEB_BROWSER : "headless"
 const idleMs = (Number(env.MUSE_WEB_IDLE_MIN) || 60) * 60_000
 const prewarm = env.MUSE_WEB_PREWARM !== "0"
@@ -76,6 +79,7 @@ const muse = new Muse({
   headless: mode === "headless",
   hidden: mode === "hidden",
   proxy,
+  attach,
   fetchImpl,
   onCookies: (id, cookies, exp, vm) => store.update(id, cookies, exp, vm),
   onLost: (why) => log(`${new Date().toTimeString().slice(0, 8)} browser lost (${why}) — a new one starts with the next request`),
@@ -86,6 +90,7 @@ const logins = new Logins({
   appCacheDir: path.join(dir, "apps"),
   dir: path.join(dir, "login"),
   proxy,
+  attach,
   fetchImpl,
   headless: env.MUSE_WEB_LOGIN_HEADLESS === "1", // tests only: a person has to see the sign-in window
   onDone: async (c, e, label, vm) => {
@@ -182,6 +187,7 @@ const server = createServer({
   key,
   port,
   site,
+  attach,
   log,
   onActivity: () => { lastUse = Date.now() },
   readUsage,
@@ -232,10 +238,10 @@ server.on("error", async (err) => {
 server.listen(port, "127.0.0.1", () => {
   log(
     `muse-web engine ${VERSION} listening on http://127.0.0.1:${port} · ${store.count()} accounts · ` +
-      `browser ${executable ? `${path.basename(executable)} (${mode})` : "not found"} · proxy ${masked(proxy)} · data ${dir}`,
+      `browser ${attach ? `attached ${attach}` : executable ? `${path.basename(executable)} (${mode})` : "not found"} · proxy ${masked(proxy)} · data ${dir}`,
   )
   log(`video: ${path.join(dir, "media")}`)
-  if (prewarm && executable) warm(prewarmHandles())
+  if (prewarm && (executable || attach)) warm(prewarmHandles())
 })
 
 async function shutdown(why) {

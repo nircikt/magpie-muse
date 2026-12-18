@@ -58,7 +58,9 @@ export class CDP {
     })
   }
 
-  send(method, params = {}, timeoutMs = this.timeoutMs) {
+  // sessionId attaches the command to a target on a flattened browser connection (an attached
+  // browser has no per-page socket of ours to open); omitted for the plain page connections.
+  send(method, params = {}, timeoutMs = this.timeoutMs, sessionId) {
     if (this.closed) return Promise.reject(new CDPError(`${method}: connection closed`))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
@@ -67,7 +69,7 @@ export class CDP {
         reject(new CDPError(`CDP ${method} timed out`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer, method })
-      this.ws.send(JSON.stringify({ id, method, params }))
+      this.ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }))
     })
   }
 

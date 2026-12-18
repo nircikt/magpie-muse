@@ -32,7 +32,7 @@
 引擎和完整版是同一份代码（`magpie-muse`），从 npm 装固定版本，不追分支：
 
 ```sh
-npm i -g magpie-muse@1.0.0    # 换版本时改这个号
+npm i -g github:nircikt/magpie-muse   # 换版本时改 commit
 muse-web-engine
 ```
 
@@ -124,7 +124,7 @@ Node 20 exits at startup with `WebSocket is not defined`, and the connector then
 engine is unreachable. Install the engine at a pinned version and run it:
 
 ```sh
-npm i -g magpie-muse@1.0.0
+npm i -g github:nircikt/magpie-muse
 muse-web-engine
 ```
 

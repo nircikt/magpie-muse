@@ -1,6 +1,6 @@
 <p align="center"><img src="icon.svg" width="72" height="72" alt=""></p>
 
-<h1 align="center">magpie-muse</h1>
+<h1 align="center">muse</h1>
 
 <p align="center">
   muse.ai 网页 → OpenAI 兼容：加固版（基于上游 0.7.5）
@@ -31,12 +31,14 @@ muse.ai 没有公开 API。这个插件自带一个本机引擎，用一个无�
 6. **同账号排队**：同一账号已有请求在跑时，后来的请求先排队等（`MUSE_WEB_QUEUE_MS`，默认 25000 ms），等满才返回 429 `account_busy`；以前是立刻 429。
 7. **`/v1/stats` 与 `x-muse-request-id`**：每个响应带请求 id，`engine.log` 同一行有同一个 id，可以对上；`GET /v1/stats` 给出对话数、失败数、排队超时数、当前忙的账号数和最后一条错误。
 8. **请求体裁剪**：回复里的媒体内联上限 2 MB，超过只给链接或本地文件，不再塞 base64；提示词超出预算时按整轮丢弃最早的对话（不切断工具调用与结果），保留 system 和最近若干轮，并在开头注明省略条数；单条过长时保留首尾 70% / 30% 并注明省略字数。
+9. **借用指纹浏览器**：`MUSE_WEB_CDP`（或插件选项 `cdp`）给出一个已开着远程调试端口的指纹浏览器地址，登录和对话都在那个浏览器里进行。引擎不另开 Chrome，也不关掉它；登录时直接读取它已有的 muse.ai 会话。见[用指纹浏览器登录](#用指纹浏览器登录可选)。
 
 ## 环境要求
 
 - [Magpie](https://github.com/yetone/magpie)，在 0.1.1223 上验证过。
 - **Node.js 22 或更新**，或者 Bun。引擎直接用全局 `WebSocket` 连 Chrome DevTools，Node 20 及更早没有这个全局对象，启动时会报 `WebSocket is not defined` 并退出；这不是可以忽略的警告，引擎起不来就没有任何接口。用 Magpie 自带的 Bun 运行时也可以，不必另装 Node。
 - 本机装有 Chrome、Edge、Chromium 或 Brave 中的任意一个。登录窗口只用这几种，不会调用系统默认浏览器，也不会复用你日常浏览器里已有的登录状态；装了多个时，登录前会让你选一个。Firefox 不能当登录窗口：引擎靠 Chrome DevTools Protocol 操作页面，Firefox 已不再提供。
+- 不想让引擎自己开浏览器时，可以借你已经在用的指纹浏览器（见[用指纹浏览器登录](#用指纹浏览器登录可选)），这样不需要本机另装 Chrome。
 - 能访问 muse.ai 的网络。需要代理时见[设置](#设置)。
 
 ## 安装
@@ -110,7 +112,7 @@ magpie provider test muse-web          # 发一条真实的小请求，检查整
 如果引擎要和 Magpie 分开运行（在社区市场装 connector 版，或想自己管理引擎进程），用 [`connector/`](connector/README.md)：
 
 ```sh
-npm i -g magpie-muse@1.0.0          # 引擎，固定版本；connector 另装
+npm i -g github:nircikt/magpie-muse   # 引擎（也可固定到某个 commit）
 muse-web-engine                     # 启动引擎，默认监听 127.0.0.1:18611
 magpie plugin add magpie-muse-connector
 export MUSE_WEB_ENGINE=http://127.0.0.1:18611
@@ -137,6 +139,38 @@ Connector 不启动浏览器、不读 cookie、不 spawn 进程，只经本机�
 名字和位置都不变，不会多出一个。
 
 没有桌面的 Linux 打不开登录窗口，插件会直接说明。
+
+### 用指纹浏览器登录（可选）
+
+不想让引擎自己开 Chrome、想让 muse.ai 看到的就是你日常那个指纹浏览器（AdsPower、BitBrowser、
+HubStudio、MoreLogin、比特浏览器……）的指纹和出口 IP，可以让引擎借它来登录和对话。
+
+1. 在这个指纹浏览器里打开 muse.ai 并登录（已经登录就不用动）。
+2. 让它的环境带上远程调试端口：启动参数里加 `--remote-debugging-port=9222`。多数指纹浏览器在环境
+   设置里叫「启动参数」或「命令行参数」；AdsPower 也可以用它自己的 local API 拿到 ws 调试地址。
+3. 把调试地址交给插件，在 `~/.config/magpie/plugins.json` 的 muse 条目里加一个选项（`spec` 保持
+   安装时的 commit 不变）：
+
+   ```json
+   {
+     "spec": "github:nircikt/magpie-muse#<commit>",
+     "options": { "cdp": "http://127.0.0.1:9222" }
+   }
+   ```
+
+   也可以设环境变量 `MUSE_WEB_CDP=http://127.0.0.1:9222`（插件选项优先）。改完重启 Magpie：
+   引擎的调试地址变了，插件会先关掉旧引擎再起新的。
+4. `magpie plugin login muse-web`。引擎连上那个浏览器，直接读它已有的 muse.ai 会话；没有会话时，
+   它会在这个浏览器里新开一个 muse.ai 标签页让你登录。**引擎不会关闭你的浏览器，也不会关那个
+   标签页**；它只在里面用独立的浏览器上下文聊天，你别的标签页和登录态都不受影响。
+
+限制与代价：
+
+- 调试端口必须在本机回环上（`127.0.0.1`），和 Magpie 在同一台机器。
+- 引擎仍然把 cookie 存进自己的数据目录（`accounts.json`），因为 Magpie 要用它续期和读额度；
+  变化的是这些 cookie 从你自己的浏览器里读出来，而不是由引擎新开的 Chrome 登录一遍。
+- 指纹浏览器关掉后，引擎会报「连不上指纹浏览器」，对话不可用；把它重新开着就恢复。设了 `cdp`
+  时不会有回退到引擎自带 Chrome 的情况，避免忽然换一个出口 IP。
 
 ### 登录信息存在哪
 
@@ -249,6 +283,7 @@ muse.ai 没有公开上下文上限。按 128K 声明，是为了让客户端在
 | `MUSE_WEB_PROXY` | 未设置时依次用 `https_proxy` 等环境变量、系统代理，都没有就直连 | 代理地址；`direct` 表示强制直连 |
 | `MUSE_WEB_BROWSER` | `headless` | 对话窗口形态：`headless`、`hidden`（窗口放到屏幕外）、`show` |
 | `MUSE_WEB_CHROME` | 自动查找 Chrome、Edge、Chromium、Brave | 登录和对话默认用的浏览器路径，必须是 Chromium 系；`firefox.exe` 不行。登录时选的浏览器只覆盖那一次登录窗口 |
+| `MUSE_WEB_CDP` | 空 | 指纹浏览器的调试地址，例如 `http://127.0.0.1:9222` 或 `ws://127.0.0.1:9222/devtools/browser/…`。设了之后引擎借它登录和对话，不再启动自己的 Chrome，也不会关掉它；插件选项 `cdp` 优先。见[用指纹浏览器登录](#用指纹浏览器登录可选) |
 | `MUSE_WEB_SITE` | `https://muse.ai` | 换成别的 muse.ai 兼容站点（测试、镜像） |
 | `MUSE_WEB_IDLE_MIN` | `60` | 闲置多少分钟后关浏览器 |
 | `MUSE_WEB_PREWARM` | 开启 | 设为 `0` 时不预热 |
@@ -275,6 +310,7 @@ muse.ai 没有公开上下文上限。按 128K 声明，是为了让客户端在
 | 首字等了很久，提示虚拟机正在预热 | muse.ai 那边的虚拟机还没就绪，稍后再试 |
 | 卡片上没有百分比 | 虚拟机还在连接，2 分钟后自动重读 |
 | 登录反复不完成，账号数一直是 0 | 默认浏览器里那个页面只是进度。请在另开的 Chromium 窗口里登录，并等引擎确认会话后它自己关掉。看 `engine.log` 有没有 `verify` 或 `warm`；状态页上的错误若是 `/api/session HTTP 403`，是出口地区或代理问题，可试 `MUSE_WEB_PROXY=direct` |
+| 报「连不上指纹浏览器」 | `MUSE_WEB_CDP` / 选项 `cdp` 指向的浏览器没开、没加 `--remote-debugging-port`，或端口被别的程序占着。用 `curl http://127.0.0.1:9222/json/version` 确认它答应调试请求；`engine.log` 启动行会写 `browser attached …` |
 | 登录失败：「已登录，但账号没有回答测试消息」 | 会话拿到了但对话不通，常见于虚拟机还在预热，稍后重新登录 |
 | 账号一个都没了，日志里有 `accounts.json` 相关字样 | 文件损坏，已备份为 `accounts.json.corrupt-<时间戳>` 并重建空库；重新登录，备份留着排查 |
 | Agent 说它看不到你的文件，或让你自己运行命令 | 模型这次没按工具格式回答，重试或换种说法；日志里会是 `tools=…→text` |
@@ -359,10 +395,11 @@ docker run --rm -v "$PWD:/plugin:ro" -w /plugin magpie-muse-linux-test node --te
 | `engine/muse.mjs` | 浏览器里的 muse.ai 页面操作 |
 | `engine/tools.mjs` | 工具调用：提示词和解析 |
 | `engine/prompt.mjs` | 把对话历史拼成发到页面的文本 |
-| `engine/login.mjs` | 浏览器登录窗口 |
+| `engine/login.mjs` | 浏览器登录窗口（自开窗口，或读指纹浏览器里已有的会话） |
+| `engine/video.mjs` | 聊天页里的视频任务：提交、轮询、取回 MP4 |
 | `engine/store.mjs` | 账号存储 |
 
-另外几个文件不含逻辑分支，但改浏览器行为时要动：`engine/cdp.mjs` 是 CDP 封装，`engine/browser.mjs` 负责查找和启动浏览器，`engine/parent.mjs` 看护插件进程。
+另外几个文件不含逻辑分支，但改浏览器行为时要动：`engine/cdp.mjs` 是 CDP 封装（含扁平会话），`engine/browser.mjs` 负责查找、启动浏览器以及连上别人开的浏览器（`attachBrowser`、`cdpEndpoint`），`engine/parent.mjs` 看护插件进程。
 
 ## 致谢
 
@@ -401,6 +438,11 @@ are listed in `x-muse-ignored`. Errors carry `error.code`; 429/503 responses car
 
 Install with `magpie plugin add github:nircikt/magpie-muse`, then `magpie plugin login muse-web`.
 The connector edition is `magpie-muse-connector` and needs an engine you run yourself.
+Set `MUSE_WEB_CDP` (or the plugin option `cdp`) to the debugging address of a fingerprint /
+anti-detect browser you already have open (`http://127.0.0.1:9222`, or the `ws://…/devtools/browser/…`
+URL its launcher prints) and the engine borrows it: sign-in reads the muse.ai session that browser
+already holds, chat runs in its own browser contexts, and the engine neither starts nor closes a
+browser of yours — your tabs and their sign-ins are left alone.
 Sign-in opens two windows: the system browser shows a local progress page, and a separate
 Chrome, Edge, Chromium or Brave window is where you actually sign in. Firefox cannot be that window.
 Needs one of those browsers. Text only for chat input. MIT licensed. For the Meta Muse Code API

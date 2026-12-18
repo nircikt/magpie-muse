@@ -5,7 +5,7 @@
 // first-token wait, raised from 40 s to 90 s after cold starts were measured at 30–47 s.
 import { randomUUID } from "node:crypto"
 import { CDP } from "./cdp.mjs"
-import { launchBrowser } from "./browser.mjs"
+import { attachBrowser, launchBrowser } from "./browser.mjs"
 
 // Cookies a sign-in must have before it counts. muse.ai used to add hatch_gw and hatch_vml
 // when the chat page opened; it no longer sends either (#2, #3). Saved when a response
@@ -407,6 +407,9 @@ export class Muse {
     headless = true,
     hidden = false,
     proxy = "",
+    // debugging address of a fingerprint browser the person runs themselves; when set the engine
+    // works inside that browser instead of starting its own Chromium
+    attach = "",
     fetchImpl = fetch,
     firstTokenMs = 90_000,
     chatTimeoutMs = 300_000,
@@ -422,7 +425,7 @@ export class Muse {
     this.onLost = onLost
     this.site = site.replace(/\/+$/, "")
     this.host = new URL(this.site).hostname
-    this.opts = { executable, appCacheDir, profileDir, headless, hidden, proxy }
+    this.opts = { executable, appCacheDir, profileDir, headless, hidden, proxy, attach: String(attach || "").trim() }
     this.fetchImpl = fetchImpl
     this.firstTokenMs = firstTokenMs
     this.chatTimeoutMs = chatTimeoutMs
@@ -468,10 +471,10 @@ export class Muse {
   }
 
   async openUsage(a) {
-    const { browser, port } = await this.start()
+    const { browser, pageSocket } = await this.start()
     const { targetId } = await browser.send("Target.createTarget", { url: "about:blank", browserContextId: a.contextId, background: true })
     // a cold browser can take longer than 15 s to answer a navigation while it loads other tabs
-    const page = await CDP.connect(`ws://127.0.0.1:${port}/devtools/page/${targetId}`, { timeoutMs: this.loadMs + 15_000 })
+    const page = await CDP.connect(pageSocket(targetId), { timeoutMs: this.loadMs + 15_000 })
     const press = async () => {
       for (const type of ["keyDown", "keyUp"]) {
         await page.send("Input.dispatchKeyEvent", { type, key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, ...(type === "keyDown" ? { text: "\r" } : {}) })
@@ -512,7 +515,11 @@ export class Muse {
   // with its contexts and tabs, so the next request starts a new one instead of failing.
   start() {
     if (this.started) return this.started
-    const started = launchBrowser({ ...this.opts, temporary: true }).then((b) => {
+    const attached = Boolean(this.opts.attach)
+    const opening = attached
+      ? attachBrowser(this.opts.attach)
+      : launchBrowser({ ...this.opts, temporary: true })
+    const started = opening.then((b) => {
       const lost = (why) => {
         if (this.started !== started) return
         this.drop()
@@ -520,11 +527,11 @@ export class Muse {
         b.close().catch(() => {})
       }
       b.browser.onClose(() => lost("connection closed"))
-      b.proc.once("exit", () => lost("browser exited"))
+      b.proc?.once("exit", () => lost("browser exited"))
       return b
     }, (err) => {
       if (this.started === started) this.started = null
-      throw new GenerationError(`浏览器启动失败: ${err.message}`)
+      throw new GenerationError(attached ? `连不上指纹浏览器: ${err.message}` : `浏览器启动失败: ${err.message}`)
     })
     this.started = started
     return started
@@ -538,6 +545,16 @@ export class Muse {
 
   async stop() {
     const running = await this.started?.catch(() => null)
+    if (running?.attached) {
+      // Only the contexts this engine created are dropped; the person's browser is left open with
+      // their own tabs and sign-ins untouched. Closing the handle just disconnects our socket.
+      for (const a of this.accounts.values()) {
+        if (a.contextId) await running.browser.send("Target.disposeBrowserContext", { browserContextId: a.contextId }, 3000).catch(() => {})
+      }
+      this.drop()
+      await running.close()
+      return
+    }
     this.drop()
     await running?.close()
   }
@@ -672,14 +689,14 @@ export class Muse {
   }
 
   async openTab(account, a) {
-    const { browser, port } = await this.start()
+    const { browser, pageSocket } = await this.start()
     // The page starts loading before the debugger attaches, so a cold open overlaps the handshake.
     const { targetId } = await browser.send("Target.createTarget", {
       url: `${this.site}/thread/new`,
       browserContextId: a.contextId,
       background: true,
     })
-    const page = await CDP.connect(`ws://127.0.0.1:${port}/devtools/page/${targetId}`, { timeoutMs: 180_000 })
+    const page = await CDP.connect(pageSocket(targetId), { timeoutMs: 180_000 })
     await Promise.all([
       page.send("Network.enable"),
       page.send("Page.enable"),

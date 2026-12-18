@@ -1,7 +1,7 @@
 NOTICE
 ======
 
-magpie-muse 1.0.0
+muse 1.1.0
 
 This repository is a hardened branch of magpie-muse-web 0.7.5:
 
@@ -32,6 +32,9 @@ multi-account use. The changes fall into these categories:
     rebuilt instead of crashing the engine at startup.
   * Account queue - per-account work is serialised through a queue, so
     concurrent requests no longer race over the same account.
+  * Fingerprint browser - with MUSE_WEB_CDP (or the plugin option cdp) the
+    engine reads the muse.ai sign-in an already-open anti-detect browser
+    holds and chats inside it, never starting or closing a browser.
   * Node 22 requirement - the engine uses the runtime's global WebSocket
     (Node 22 or later, or Bun). engines.node is ">=22", and CDP.connect
     raises a clear CDPError when the global WebSocket is missing.

@@ -91,14 +91,14 @@ function listen() {
   } }
 }
 
-async function boot() {
+async function boot(options) {
   const fake = listen()
   fake.server.listen(0, "127.0.0.1")
   await once(fake.server, "listening")
   const { port } = fake.server.address()
   process.env.MUSE_WEB_ENGINE = `http://127.0.0.1:${port}`
   process.env.MUSE_WEB_ENGINE_KEY = "engine-test-key"
-  const hooks = await MuseWebPlugin()
+  const hooks = await MuseWebPlugin(undefined, options)
   const loaded = await hooks.auth.loader(async () => ({ type: "api", key: "acct-handle-1" }))
   return {
     ...fake,
@@ -243,6 +243,20 @@ test("the chosen browser goes to the engine with the sign-in request", async () 
     assert.deepEqual(JSON.parse(hit.body), { browser: chosen })
     // Without a choice the request stays as it was, so the engine's own default is used.
     await oauth.authorize()
+    assert.equal(fx.seen.filter((r) => r.url === "/v1/login").at(-1).body, "")
+  } finally {
+    await fx.close()
+  }
+})
+
+test("with a fingerprint browser the sign-in is read from it, and no browser is offered", async () => {
+  const fx = await boot({ cdp: "http://127.0.0.1:9222" })
+  try {
+    const oauth = fx.hooks.auth.methods.find((m) => m.type === "oauth")
+    assert.equal(oauth.prompts, undefined, "there is nothing to choose: the fingerprint browser is the one")
+    const started = await oauth.authorize({ browser: "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe" })
+    assert.match(started.instructions, /指纹浏览器/)
+    // a browser path in the request would be meaningless: the engine borrows the configured browser
     assert.equal(fx.seen.filter((r) => r.url === "/v1/login").at(-1).body, "")
   } finally {
     await fx.close()

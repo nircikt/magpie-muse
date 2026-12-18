@@ -6,7 +6,7 @@
 import { randomBytes } from "node:crypto"
 import { existsSync, rmSync } from "node:fs"
 import path from "node:path"
-import { launchBrowser } from "./browser.mjs"
+import { attachBrowser, launchBrowser } from "./browser.mjs"
 import { CDP } from "./cdp.mjs"
 import { AuthError, ESSENTIAL, renewSession } from "./muse.mjs"
 
@@ -16,10 +16,10 @@ export function noDesktop(platform = process.platform, env = process.env) {
 }
 
 export class Logins {
-  constructor({ site, executable, appCacheDir, dir, proxy = "", fetchImpl = fetch, everyMs = 2000, limitMs = 15 * 60_000, headless = false, onDone }) {
+  constructor({ site, executable, appCacheDir, dir, proxy = "", attach = "", fetchImpl = fetch, everyMs = 2000, limitMs = 15 * 60_000, headless = false, onDone }) {
     this.site = site.replace(/\/+$/, "")
     this.host = new URL(this.site).hostname
-    Object.assign(this, { executable, appCacheDir, dir, proxy, fetchImpl, everyMs, limitMs, headless, onDone })
+    Object.assign(this, { executable, appCacheDir, dir, proxy, attach: String(attach || "").trim(), fetchImpl, everyMs, limitMs, headless, onDone })
     this.runs = new Map() // id → {status, step, handle?, expires?, error?, stop?}
   }
 
@@ -40,11 +40,100 @@ export class Logins {
     }
   }
 
+  // The same step in a browser we only borrowed: the chat page is opened on the tab that was
+  // already showing muse.ai (or the one opened for the sign-in) through a flat session.
+  async openChatAttached(browser, targetId) {
+    if (!targetId) return
+    const { sessionId } = await browser.send("Target.attachToTarget", { targetId, flatten: true })
+    try {
+      await browser.send("Page.navigate", { url: `${this.site}/thread/new` }, 30_000, sessionId)
+    } finally {
+      await browser.send("Target.detachFromTarget", { sessionId }).catch(() => {})
+    }
+  }
+
+  // Sign-in read from a fingerprint / anti-detect browser the person already uses (its debugging
+  // address is in attach): if that browser is logged in to muse.ai the cookies are taken as they
+  // are; if not, a muse.ai tab is opened there for them to sign in. The browser is never closed
+  // and its tabs are left open: it is theirs, only the debugging socket is this run's.
+  async startAttached(id, run) {
+    let opened
+    try {
+      opened = await attachBrowser(this.attach)
+    } catch (err) {
+      Object.assign(run, { status: "failed", error: err.message })
+      return id
+    }
+    const { browser } = opened
+    run.status = "pending"
+    run.step = "已连接指纹浏览器，正在读取 muse.ai 的登录状态"
+    let closed = false
+    let timer = null
+    const close = () => {
+      if (closed) return
+      closed = true
+      clearInterval(timer)
+      opened.close().catch(() => {})
+    }
+    const finish = (fields) => {
+      if (run.status !== "pending") return
+      Object.assign(run, fields)
+      close()
+    }
+    run.stop = () => finish({ status: "failed", error: "引擎停止了，登录没有完成" })
+    browser.onClose(() => { if (!closed) finish({ status: "failed", error: "指纹浏览器连接断开了，登录没有完成" }) })
+    let targetId = ""
+    try {
+      const { targetInfos = [] } = await browser.send("Target.getTargets", {})
+      const mine = targetInfos.find((t) => t.type === "page" && typeof t.url === "string" && t.url.includes(`//${this.host}`))
+      if (mine) targetId = mine.targetId
+      else targetId = (await browser.send("Target.createTarget", { url: `${this.site}/` })).targetId || ""
+      if (!mine) run.step = "已在内指纹浏览器打开 muse.ai，请在这个窗口里登录（已登录会自动读取）"
+    } catch (err) {
+      return finish({ status: "failed", error: `打不开指纹浏览器里的 muse.ai 页面：${err.message}` })
+    }
+    const started = Date.now()
+    let busy = false
+    let sentToChat = 0
+    timer = setInterval(async () => {
+      if (busy || run.status !== "pending") return
+      if (Date.now() - started > this.limitMs) return finish({ status: "failed", error: "登录超时" })
+      busy = true
+      try {
+        const got = await this.cookies(browser)
+        if (got.cookies.hatch_sess && !ESSENTIAL.every((n) => got.cookies[n]) && Date.now() - sentToChat > 20_000) {
+          sentToChat = Date.now()
+          run.step = "已登录，正在打开聊天页领取会话"
+          await this.openChatAttached(browser, targetId)
+        }
+        if (ESSENTIAL.every((n) => got.cookies[n])) {
+          run.step = "正在向 muse.ai 确认会话"
+          const renewed = await renewSession(this.site, got.cookies, got.exp, { fetchImpl: this.fetchImpl, wakeVm: false })
+          // the sign-in is captured; the person's browser and its tab stay as they are
+          close()
+          run.step = "已领到会话，正在发一条测试消息确认账号能回答"
+          try {
+            const saved = await this.onDone(renewed.cookies, renewed.cookies_exp, renewed.label, renewed.vm)
+            finish({ status: "done", handle: saved.handle, expires: saved.expires, label: saved.label })
+          } catch (err) {
+            finish({ status: "failed", error: err.message })
+          }
+        }
+      } catch (err) {
+        if (!(err instanceof AuthError)) run.note = err.message
+      } finally {
+        busy = false
+      }
+    }, this.everyMs)
+    return id
+  }
+
   async start(browser = "") {
     const id = randomBytes(9).toString("base64url")
     const profileDir = path.join(this.dir, id)
     const run = { status: "starting" }
     this.runs.set(id, run)
+    if (this.attach) return this.startAttached(id, run)
     if (!this.headless && noDesktop()) {
       Object.assign(run, { status: "failed", error: "这台 Linux 没有图形桌面（DISPLAY / WAYLAND_DISPLAY 都没设），弹不出登录窗口；请在有桌面的会话里登录" })
       return id

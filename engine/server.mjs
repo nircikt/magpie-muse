@@ -132,15 +132,17 @@ async function body(req, limit = 8 << 20) {
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c])
 
-function loginPage(state) {
+function loginPage(state, attach = "") {
   const done = state?.status === "done"
   const failed = state?.status === "failed" || !state
-  const title = done ? "登录完成" : failed ? "登录没有完成" : "请到另一个浏览器窗口登录 muse.ai"
+  const title = done ? "登录完成" : failed ? "登录没有完成" : attach ? "请在你自己的指纹浏览器里登录 muse.ai" : "请到另一个浏览器窗口登录 muse.ai"
   const note = done
     ? "可以关掉这个页面，回到 Magpie。"
     : failed
       ? esc(state?.error || "找不到这次登录，请回到 Magpie 重新发起。")
-      : `这个页面只显示进度，这里不能登录。请在引擎另外打开的 Chrome、Edge、Chromium 或 Brave 窗口里完成登录。${esc(state.step || "")}${state.note ? `（上一次出错：${esc(state.note)}）` : ""}。登录成功后那个窗口会自动关闭，这个页面也会更新。`
+      : attach
+        ? `这个页面只显示进度，这里不能登录。请在你自己的指纹浏览器（${esc(attach)}）里完成登录；已登录的话引擎会直接读取会话，你的浏览器和标签页都不会被关闭。${esc(state.step || "")}${state.note ? `（上一次出错：${esc(state.note)}）` : ""}。`
+        : `这个页面只显示进度，这里不能登录。请在引擎另外打开的 Chrome、Edge、Chromium 或 Brave 窗口里完成登录。${esc(state.step || "")}${state.note ? `（上一次出错：${esc(state.note)}）` : ""}。登录成功后那个窗口会自动关闭，这个页面也会更新。`
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>muse-web 登录</title>
 ${done || failed ? "" : '<meta http-equiv="refresh" content="2">'}
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -154,7 +156,7 @@ p{margin:0;opacity:.75}
 </style></head><body><main><h1><span class="dot"></span>${title}</h1><p>${note}</p></main></body></html>`
 }
 
-export function createServer({ muse, logins, store, key, port = 18611, log = () => {}, onActivity = () => {}, onShutdown = () => {}, readUsage = (a, maxAgeMs) => muse.readUsage(a, { maxAgeMs }).catch(() => null), site = muse?.site, video = null, heartbeatMs = 10_000, queueMs = envMs("MUSE_WEB_QUEUE_MS", 25_000), earlyHeadersMs = EARLY_HEADERS_MS }) {
+export function createServer({ muse, logins, store, key, port = 18611, log = () => {}, onActivity = () => {}, onShutdown = () => {}, readUsage = (a, maxAgeMs) => muse.readUsage(a, { maxAgeMs }).catch(() => null), site = muse?.site, video = null, attach = "", heartbeatMs = 10_000, queueMs = envMs("MUSE_WEB_QUEUE_MS", 25_000), earlyHeadersMs = EARLY_HEADERS_MS }) {
   const busy = new Set()
   // What each conversation last sent, so a client that rewrites its history (regenerate, edit an
   // earlier turn) gets a thread of its own instead of being appended to one that already holds it.
@@ -498,7 +500,9 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
   }
 
   const routes = {
-    "GET /v1/health": (req, res) => json(res, 200, { ok: true, engine: "muse-web", version: VERSION, accounts: store.count() }),
+    // attach is the debugging address of the fingerprint browser this engine borrowed, if any:
+    // the plugin compares it with its own setting to know whether the running engine is the right one.
+    "GET /v1/health": (req, res) => json(res, 200, { ok: true, engine: "muse-web", version: VERSION, accounts: store.count(), ...(attach ? { attach } : {}) }),
     "GET /v1/models": (req, res) => {
       authorize(req)
       json(res, 200, { object: "list", data: [{ id: MODEL, object: "model", owned_by: "muse.ai" }] })
@@ -613,7 +617,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
         if (!state) throw new HttpError(404, "no such login", "login_not_found")
         json(res, 200, state)
       } else if (req.method === "GET" && (m = url.pathname.match(/^\/login\/([\w-]+)$/))) {
-        const html = loginPage(logins.status(m[1]))
+        const html = loginPage(logins.status(m[1]), attach)
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
         res.end(html)
       } else throw new HttpError(404, "not found", "not_found")

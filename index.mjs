@@ -186,6 +186,10 @@ async function toolHandle(input, opt) {
 
 export const MuseWebPlugin = async (_input, options) => {
   const opt = options && typeof options === "object" ? options : {}
+  // A fingerprint browser already open on this machine (its debugging address, e.g.
+  // "http://127.0.0.1:9222"): the engine borrows it for sign-in and chat instead of starting
+  // its own Chromium, and never closes it. Plugin option "cdp" wins over MUSE_WEB_CDP.
+  const attach = String(opt.cdp ?? process.env.MUSE_WEB_CDP ?? "").trim()
   // An engine named in options or MUSE_WEB_ENGINE is run by someone else; otherwise the plugin runs its own.
   const external = () => Boolean(opt.engine || process.env.MUSE_WEB_ENGINE)
   const engineOrigin = () => checkedOrigin(originFrom(opt.engine || process.env.MUSE_WEB_ENGINE || `http://127.0.0.1:${enginePort()}`))
@@ -197,14 +201,14 @@ export const MuseWebPlugin = async (_input, options) => {
     return existsSync(file) ? readFileSync(file, "utf8").trim() : ""
   }
 
-  // The running engine's version, or "" when nothing of ours answers.
+  // The running engine's version and the browser it borrows, or null when nothing of ours answers.
   async function running() {
     try {
       const res = await fetch(`${engineOrigin()}/v1/health`, { signal: AbortSignal.timeout(1500) })
       const body = res.ok ? await res.json() : null
-      return body?.engine === "muse-web" ? String(body.version || "?") : ""
+      return body?.engine === "muse-web" ? { version: String(body.version || "?"), attach: String(body.attach || "") } : null
     } catch {
-      return ""
+      return null
     }
   }
 
@@ -237,22 +241,24 @@ export const MuseWebPlugin = async (_input, options) => {
     if (external()) return Promise.resolve(true)
     if (!force && Date.now() - checkedAt < 30_000) return Promise.resolve(true)
     starting ??= (async () => {
-      const version = await running()
-      if (current(version)) return true
-      // An engine left from an older plugin version is replaced; same data dir, same accounts.
-      if (version) await retire()
+      const run = await running()
+      if (run && current(run.version) && run.attach === attach) return true
+      // An engine left from an older plugin version, or one that borrows a different browser,
+      // is replaced; same data dir, same accounts.
+      if (run) await retire()
       const child = spawn(process.execPath, [ENGINE_MAIN], {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
-        env: { ...process.env, NODE_USE_ENV_PROXY: "1", MUSE_WEB_PARENT_PID: String(process.pid) },
+        env: { ...process.env, NODE_USE_ENV_PROXY: "1", MUSE_WEB_PARENT_PID: String(process.pid), MUSE_WEB_CDP: attach },
       })
       child.on("error", () => {})
       child.unref()
       const end = Date.now() + ENGINE_START_MS
       while (Date.now() < end) {
         await sleep(300)
-        if (current(await running())) return true
+        const now = await running()
+        if (now && current(now.version) && now.attach === attach) return true
       }
       return false
     })().then((ok) => {
@@ -284,12 +290,14 @@ export const MuseWebPlugin = async (_input, options) => {
 
   async function browserLogin(inputs = {}) {
     const browser = typeof inputs?.browser === "string" ? inputs.browser.trim() : ""
-    const res = await control("/v1/login", "POST", "", browser ? { browser } : undefined)
+    const res = await control("/v1/login", "POST", "", browser && !attach ? { browser } : undefined)
     if (!res?.ok) throw new Error(res ? `muse-web 引擎没能开始登录（HTTP ${res.status}）` : "muse-web 引擎没有启动；日志在数据目录的 engine.log")
     const { id, url } = await res.json()
     return {
       url,
-      instructions: "在弹出的浏览器窗口里登录 muse.ai。登录后窗口会自动关闭，引擎再发一条测试消息，账号能回答才算登录成功。",
+      instructions: attach
+        ? `已连接指纹浏览器（${attach}）。若里面已登录 muse.ai，会自动读取会话；没登录的话，请在该浏览器新开的 muse.ai 标签页里登录。登录完成后你的浏览器和标签页都不会被关闭，引擎再发一条测试消息确认账号能回答。`
+        : "在弹出的浏览器窗口里登录 muse.ai。登录后窗口会自动关闭，引擎再发一条测试消息，账号能回答才算登录成功。",
       method: "auto",
       async callback() {
         const end = Date.now() + LOGIN_LIMIT_MS
@@ -320,8 +328,9 @@ export const MuseWebPlugin = async (_input, options) => {
   // Start (and so pre-warm) the engine as soon as Magpie loads the plugin, not at the first message.
   if (!external()) ensureEngine().catch(() => {})
 
-  // An engine someone else runs may be on another machine, so its browsers are not ours to list.
-  const browsers = external() ? [] : browserOptions()
+  // An engine someone else runs may be on another machine, so its browsers are not ours to list;
+  // a fingerprint browser is the only browser involved, so there is nothing to choose either.
+  const browsers = external() || attach ? [] : browserOptions()
 
   return {
     config: async (cfg) => {
