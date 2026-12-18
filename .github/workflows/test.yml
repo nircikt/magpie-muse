@@ -1,0 +1,46 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    timeout-minutes: 15
+    continue-on-error: false
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [22]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          # This repo has no dependencies and no lockfile; hash package.json for the cache key.
+          cache-dependency-path: package.json
+      # Nothing to install today. The step keeps `npm test` and the cache working if a lockfile
+      # ever appears, and never runs lifecycle scripts of a dependency.
+      - name: Install (no dependencies)
+        shell: bash
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --ignore-scripts --no-audit --no-fund || npm install --ignore-scripts --no-audit --no-fund
+          else
+            npm install --ignore-scripts --no-audit --no-fund
+          fi
+      # `npm test` is used instead of raw globs: its quotes survive cmd.exe on Windows, where
+      # Node expands `test/*.test.mjs` itself.
+      - name: Tests
+        # A browser case that fails mid-launch used to keep node alive after the report (Chrome
+        # holding the temp profile, and the stderr pipe, open). The suite now ends its browsers on
+        # the way out; the bound stays as a net on runners where Chrome behaves differently.
+        timeout-minutes: 12
+        run: npm test
+      # Runs even when the suite fails: the engine's own startup is a separate signal.
+      - name: Smoke (engine starts, answers, shuts down; no browser)
+        if: always()
+        run: node scripts/smoke-engine.mjs

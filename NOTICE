@@ -1,0 +1,46 @@
+NOTICE
+======
+
+magpie-muse 1.0.0
+
+This repository is a hardened branch of magpie-muse-web 0.7.5:
+
+    https://github.com/JohnWangggg/magpie-muse-web
+
+    Copyright (c) 2026 JohnWang
+    Licensed under the MIT License; see LICENSE for the full text.
+
+Upstream is a Magpie provider plugin for muse.ai: sign in to each account in
+a browser window, use Muse Spark with tool calls in Codex, OpenCode and other
+agents, and see each account's weekly usage. The CDP client in
+engine/cdp.mjs was in turn ported from muse2api's cdp.py
+(MIT, MUSE2API Authors).
+
+Changes in this branch
+----------------------
+
+This branch (maintained by nircikt) hardens the engine for long-lived,
+multi-account use. The changes fall into these categories:
+
+  * SSE heartbeat - the streaming path keeps the upstream connection alive
+    and notices a dead stream instead of hanging until the timeout.
+  * Parameter guard - request parameters are validated and normalised before
+    they reach muse.ai, so bad input fails fast with a clear error.
+  * Abort stops the page - cancelling a run also aborts the in-page request,
+    so the browser tab stops generating instead of working on a dead run.
+  * Corrupt-store recovery - a damaged local state store is detected and
+    rebuilt instead of crashing the engine at startup.
+  * Account queue - per-account work is serialised through a queue, so
+    concurrent requests no longer race over the same account.
+  * Node 22 requirement - the engine uses the runtime's global WebSocket
+    (Node 22 or later, or Bun). engines.node is ">=22", and CDP.connect
+    raises a clear CDPError when the global WebSocket is missing.
+
+Licensing
+---------
+
+No upstream code is relicensed: every file stays under the MIT License in
+LICENSE, and the original copyright notice (Copyright (c) 2026 JohnWang) is
+preserved. If you redistribute this branch or a work derived from it, keep
+this NOTICE and LICENSE together with the sources, and keep the upstream
+attribution to JohnWangggg/magpie-muse-web, as the MIT License requires.
