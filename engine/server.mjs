@@ -536,10 +536,29 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
       meta.account = acct.id
       let u = muse.usageOf(acct.id)
       const { ready } = muse.state(acct.id)
+      const stale = !u || Date.now() - u.at > USAGE_STALE_MS
+      // A session muse.ai has forgotten must not be shown as an idle account with old meters:
+      // ask over HTTP first (cheap, wakes no VM), so the card says "sign in again" instead.
+      if (stale) {
+        try {
+          await muse.sessionState(acct)
+        } catch (err) {
+          if (err instanceof AuthError) throw new HttpError(401, err.message, "session_expired")
+        }
+      }
       if (ready && !busy.has(acct.id) && (!u || Date.now() - u.at > USAGE_STALE_MS)) {
         const reading = readUsage(acct, USAGE_STALE_MS)
         // under the plugin's 10 s for an engine call; a slower reading shows on the next ask
-        if (!u) u = await Promise.race([reading, new Promise((r) => setTimeout(r, USAGE_WAIT_MS).unref?.())]) || muse.usageOf(acct.id)
+        if (!u) {
+          try {
+            u = (await Promise.race([reading, new Promise((r) => setTimeout(r, USAGE_WAIT_MS).unref?.())])) || muse.usageOf(acct.id)
+          } catch (err) {
+            if (err instanceof AuthError) throw new HttpError(401, err.message, "session_expired")
+          }
+        } else {
+          // a background renewal that fails must not surface as an unhandled rejection
+          reading.catch(() => {})
+        }
       }
       const status = busy.has(acct.id) ? "正在回答" : ready ? "已就绪" : "闲置，下一条约需 30 秒唤醒"
       const expires = expiryMs(acct.cookies_exp)

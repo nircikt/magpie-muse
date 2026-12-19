@@ -235,6 +235,21 @@ const READY_JS = `(function(){
   return 'ready';
 })()`
 
+// What a page says when the stored sign-in no longer works: Muse hands the browser to its Meta
+// sign-in (auth.meta.com, auth.muse.ai) and draws "Welcome to Muse · Continue with Facebook".
+const AUTH_HOSTS = ["auth.meta.com", "auth.muse.ai", "www.facebook.com", "accountscenter.facebook.com"]
+const AUTH_PAGE = /welcome to muse|continue with (?:facebook|instagram)|log ?in to muse|sign ?in to muse|使用 ?facebook ?(?:继续|登录)|继续使用 ?instagram/i
+
+// One evaluation per poll: is the chat page ready, did it leave muse.ai, does it ask for a sign-in.
+const PAGE_STATE_JS = `(function(){
+  return JSON.stringify({
+    host: location.hostname,
+    ready: ${READY_JS},
+    auth: ${AUTH_PAGE}.test(document.body ? (document.body.innerText || '') : '') ||
+      ${JSON.stringify(AUTH_HOSTS)}.indexOf(location.hostname) >= 0
+  });
+})()`
+
 const STOP_JS = `(function(){
   var b = document.querySelector('[data-testid="hatch-composer-stop-button"]')
     || document.querySelector('button[aria-label*="Stop" i]')
@@ -395,8 +410,13 @@ export function settle(sent, txt, final = false) {
 }
 
 const USAGE_RETRY_MS = 2 * 60_000
+// A polling card asks for usage often; one sign-in check a minute is enough to notice a refusal.
+const SESSION_CHECK_MS = 60_000
 const VERIFY = "\u0000verify"
 const VERIFY_PROMPT = "这是一条连通测试，请只回复：OK"
+
+// muse.ai itself, or a subdomain of it (an attached fingerprint browser may answer on www).
+const onSite = (host, site) => Boolean(host) && (host === site || host.endsWith(`.${site}`))
 
 export class Muse {
   constructor({
@@ -440,11 +460,48 @@ export class Muse {
     this.reading = new Map()
     // account id → when its last reading failed; a VM still connecting isn't asked every poll
     this.usageFailed = new Map()
+    // account id → {at, vmState} or {at, err} from the last cheap sign-in check, and the checks
+    // still running, so a polled card and the keep-alive never ask muse.ai twice at once
+    this.session = new Map()
+    this.sessionChecking = new Map()
     this.started = null
   }
 
   usageOf(accountId) {
     return this.usage.get(accountId) || null
+  }
+
+  // A cheap test of the stored sign-in over HTTP: /api/session answers 401 once muse.ai has
+  // forgotten the session, and rotates its cookies on a success. No browser, no VM wake, so it
+  // is safe to run while the account is idle: that is what keeps the card honest and the
+  // sign-in alive between chats. Cache: maxAgeMs. A network error is not a refusal.
+  sessionState(account, { maxAgeMs = SESSION_CHECK_MS } = {}) {
+    const had = this.session.get(account.id)
+    if (had && Date.now() - had.at < maxAgeMs) {
+      if (had.err) return Promise.reject(had.err)
+      return Promise.resolve(had)
+    }
+    const running = this.sessionChecking.get(account.id)
+    if (running) return running
+    const run = renewSession(this.site, account.cookies, account.cookies_exp, { fetchImpl: this.fetchImpl, wakeVm: false })
+      .then((r) => {
+        this.onCookies(account.id, r.cookies, r.cookies_exp, r.vm)
+        const ok = { at: Date.now(), vm: r.vm, vmState: r.vmState }
+        this.session.set(account.id, ok)
+        return ok
+      })
+      .catch((err) => {
+        if (err instanceof AuthError) this.session.set(account.id, { at: Date.now(), err })
+        throw err
+      })
+      .finally(() => this.sessionChecking.delete(account.id))
+    this.sessionChecking.set(account.id, run)
+    return run
+  }
+
+  // After a new sign-in the old verdict says nothing about the cookies now stored.
+  forgetSession(accountId) {
+    this.session.delete(accountId)
   }
 
   // Reads the account's usage in a throwaway tab of its context, once at a time. Never starts
@@ -703,25 +760,46 @@ export class Muse {
       page.send("Runtime.enable"),
       page.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {}),
     ])
+    // true: ready; "auth": the page left muse.ai or asks for a sign-in (fails at once, not after
+    // loadMs); false: still loading. A refused sign-in never waits out the full load window.
     const readyBy = async (ms) => {
       const end = Date.now() + ms
       while (Date.now() < end) {
         await sleep(80)
-        if ((await page.js(READY_JS).catch(() => "")) === "ready") return true
+        const raw = await page.js(PAGE_STATE_JS).catch(() => "")
+        let s
+        try {
+          s = raw ? JSON.parse(raw) : null
+        } catch {
+          s = null
+        }
+        if (!s) continue
+        // about:blank before the navigation lands has no host: still loading, not a sign-out
+        if (!s.host) continue
+        if (s.ready === "ready") return true
+        if (s.auth || !onSite(s.host, this.host)) return "auth"
       }
       return false
     }
-    if (await readyBy(this.loadMs)) return { page, targetId, used: false, at: Date.now() }
-    const body = String((await page.js("document.body ? document.body.innerText.slice(0,1200) : ''").catch(() => "")) || "")
+    const ready = await readyBy(this.loadMs)
+    if (ready === true) return { page, targetId, used: false, at: Date.now() }
+    const info = {
+      host: "",
+      text: "",
+      ...(JSON.parse(
+        (await page.js(`JSON.stringify({ host: location.hostname, text: document.body ? (document.body.innerText || '').slice(0, 1200) : '' })`).catch(() => "null")) || "null",
+      ) || {}),
+    }
+    const signedOut = ready === "auth" || !onSite(info.host, this.host) || AUTH_PAGE.test(info.text) || SIGNED_OUT.test(info.text.toLowerCase())
     // A VM that is still connecting gets one more window; anything else has already failed.
-    if ((CONNECTING.test(body) || WARMING.test(body)) && (await readyBy(this.loadMs))) {
+    if (!signedOut && (CONNECTING.test(info.text) || WARMING.test(info.text)) && (await readyBy(this.loadMs)) === true) {
       return { page, targetId, used: false, at: Date.now() }
     }
     page.close()
     await browser.send("Target.closeTarget", { targetId }).catch(() => {})
-    if (SIGNED_OUT.test(body.toLowerCase())) {
+    if (signedOut) {
       await this.closeAccount(account.id)
-      throw new AuthError("会话已被 muse.ai 登出，需要重新登录")
+      throw new AuthError("会话已被 muse.ai 登出：页面跳到了登录页（Meta 登录 / Welcome to Muse），需要重新登录")
     }
     throw new GenerationError("muse.ai 页面加载超时（没出现聊天输入框）；未确认登录失效")
   }

@@ -1,6 +1,6 @@
 {
   "name": "magpie-muse-connector",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Connect Magpie to a muse-web engine you run yourself: no browser, no cookie access, no spawned processes",
   "type": "module",
   "main": "./index.mjs",

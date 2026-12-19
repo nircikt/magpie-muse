@@ -377,7 +377,7 @@ describe("pure parts", () => {
 const executable = findBrowser()
 
 describe("engine against a fake muse.ai in a real browser", { skip: executable ? false : "no Chrome/Edge/Chromium installed", timeout: 180_000 }, () => {
-  let fake, dir, store, muse, logins, server, base, good, expired
+  let fake, dir, store, muse, logins, server, base, good, expired, meta
   const key = "test-key"
 
   before(async () => {
@@ -386,6 +386,8 @@ describe("engine against a fake muse.ai in a real browser", { skip: executable ?
     store = new Store(path.join(dir, "accounts.json"))
     good = store.add(goodCookies(), {}).handle
     expired = store.add({ ...goodCookies(), hatch_sess: "expired" }, {}).handle
+    // a session muse.ai answers by handing the browser to its Meta sign-in
+    meta = store.add({ ...goodCookies(), hatch_sess: "meta" }, {}).handle
     muse = new Muse({ site: fake.site, executable, profileDir: path.join(dir, "browser"), headless: true, proxy: "direct", quietMs: 1500, shortQuietMs: 300, onCookies: (id, c, e) => store.update(id, c, e) })
     logins = new Logins({ site: fake.site, executable, dir: path.join(dir, "login"), proxy: "direct", headless: true, everyMs: 300, onDone: (c, e, label, vm) => store.add(c, e, label, vm) })
     const port = await freePort()
@@ -708,11 +710,42 @@ describe("engine against a fake muse.ai in a real browser", { skip: executable ?
     assert.match(store.get(good).cookies.hatch_vml, /^renewed/)
   })
 
+  test("a session check is HTTP only: it renews the cookies without waking the VM, and a refused sign-in is an AuthError", async () => {
+    const wakes = fake.state.wakeCalls
+    const ok = await muse.sessionState(store.get(good), { maxAgeMs: 0 })
+    assert.equal(ok.vmState, "RUNNING")
+    assert.equal(fake.state.wakeCalls, wakes)
+    assert.match(store.get(good).cookies.hatch_vml, /^renewed/)
+    await assert.rejects(muse.sessionState(store.get(meta), { maxAgeMs: 0 }), /认证失败/)
+    // the refusal is kept for a minute: a polled card does not hammer the endpoint
+    const before = fake.state.sessionCalls
+    await assert.rejects(muse.sessionState(store.get(meta)))
+    assert.equal(fake.state.sessionCalls, before)
+  })
+
   test("a signed-out account is 401, as is an unknown one", async () => {
     const res = await call("/v1/chat/completions", { account: expired, body: { messages: [{ role: "user", content: "hi" }] } })
     assert.equal(res.status, 401)
     assert.equal((await call("/v1/session/refresh", { account: expired, method: "POST" })).status, 401)
     assert.equal((await call("/v1/usage", { account: "muse-nope" })).status, 401)
+    // the card must say "sign in again", not "idle" with yesterday's meters
+    const usage = await call("/v1/usage", { account: expired })
+    assert.equal(usage.status, 401)
+    assert.equal((await usage.json()).error.code, "session_expired")
+  })
+
+  test("a page that hands the browser to the Meta sign-in is a sign-out, not a load timeout", async () => {
+    // skip the HTTP renewal so the page itself has to be recognised
+    muse.acct(meta).lastRenew = Date.now()
+    const t0 = Date.now()
+    const res = await call("/v1/chat/completions", { account: meta, body: { messages: [{ role: "user", content: "hi" }] } })
+    assert.equal(res.status, 401)
+    assert.match((await res.json()).error.message, /登出|登录/)
+    // no 30 s load window: the Meta page is recognised while it loads
+    assert.ok(Date.now() - t0 < 20_000, `took ${Date.now() - t0} ms`)
+    const usage = await call("/v1/usage", { account: meta })
+    assert.equal(usage.status, 401)
+    assert.equal((await usage.json()).error.code, "session_expired")
   })
 
   test("the usage card shows the settings page's meters, the account, and whether its page is ready", async () => {

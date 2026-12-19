@@ -80,6 +80,9 @@ async function go(){
 </script></body></html>`
 
 const SIGNED_OUT = `<!doctype html><html><body><h1>Log in to Muse</h1><button>Log in</button></body></html>`
+// Like the page muse.ai hands the browser to when its session is gone: the Meta sign-in, not
+// muse.ai's own DOM, and no "/thread/new" content at all.
+const META_LOGIN = `<!doctype html><html><body><h1>Welcome to Muse</h1><button>Continue with Facebook</button><div>Use mobile number or email</div></body></html>`
 
 function cookies(req) {
   return Object.fromEntries(
@@ -122,6 +125,7 @@ export async function startFakeMuse({ loginDelayMs = 600 } = {}) {
       // The chat page sets no hatch_gw or hatch_vml, as muse.ai no longer does (#2, #3).
       const headers = { "content-type": "text/html; charset=utf-8" }
       res.writeHead(200, headers)
+      if (String(c.hatch_sess || "").startsWith("meta")) return res.end(META_LOGIN)
       return res.end(signedIn ? chatPage(state) : SIGNED_OUT)
     }
     if (url.pathname === "/") {

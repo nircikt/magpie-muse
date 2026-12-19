@@ -93,10 +93,12 @@ const logins = new Logins({
   attach,
   fetchImpl,
   headless: env.MUSE_WEB_LOGIN_HEADLESS === "1", // tests only: a person has to see the sign-in window
-  onDone: async (c, e, label, vm) => {
-    const saved = store.add(c, e, label, vm)
-    // the account's context still holds the cookies of before
-    if (saved.again) await muse.closeAccount(saved.handle).catch(() => {})
+    onDone: async (c, e, label, vm) => {
+      const saved = store.add(c, e, label, vm)
+      // a refusal cached before this sign-in says nothing about the cookies saved now
+      muse.forgetSession(saved.handle)
+      // the account's context still holds the cookies of before
+      if (saved.again) await muse.closeAccount(saved.handle).catch(() => {})
     woken.set(saved.handle, Date.now())
     // signing in is use: this account is wanted now, whatever its lastUsed said before
     store.touch(saved.handle)
@@ -213,6 +215,23 @@ setInterval(async () => {
   }
 }, 30 * 60_000).unref()
 
+// muse.ai forgets a session nobody renews. The keep-alive above also wakes the VM, so it runs
+// rarely; this one is only the HTTP /api/session call (no browser, no wake) every 30 minutes,
+// which keeps the sign-in fresh and saves the cookies it rotates. An account muse.ai refuses is
+// logged once, and the usage card then says to sign in again.
+async function checkSessions() {
+  for (const handle of store.handles()) {
+    const account = store.get(handle)
+    if (!account) continue
+    try {
+      await muse.sessionState(account, { maxAgeMs: 0 })
+    } catch (err) {
+      log(`${new Date().toTimeString().slice(0, 8)} session account=${handle} failed reason=${redact(err.message)}`)
+    }
+  }
+}
+setInterval(checkSessions, 30 * 60_000).unref()
+
 // The browser is the heavy part; let it go when nobody has used the engine for a while.
 setInterval(() => {
   if (muse.started && Date.now() - lastUse > idleMs) {
@@ -237,10 +256,13 @@ server.on("error", async (err) => {
 
 server.listen(port, "127.0.0.1", () => {
   log(
-    `muse-web engine ${VERSION} listening on http://127.0.0.1:${port} · ${store.count()} accounts · ` +
+    `${new Date().toTimeString().slice(0, 8)} muse-web engine ${VERSION} listening on http://127.0.0.1:${port} · ${store.count()} accounts · ` +
       `browser ${attach ? `attached ${attach}` : executable ? `${path.basename(executable)} (${mode})` : "not found"} · proxy ${masked(proxy)} · data ${dir}`,
   )
   log(`video: ${path.join(dir, "media")}`)
+  // A session left from an earlier run is checked before a card asks: five seconds in, so the
+  // listening line is written first.
+  setTimeout(checkSessions, 5_000).unref()
   if (prewarm && (executable || attach)) warm(prewarmHandles())
 })
 
