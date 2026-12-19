@@ -53,6 +53,10 @@ const key = engineKey(dir)
 const port = enginePort(env)
 const site = (env.MUSE_WEB_SITE || "https://muse.ai").replace(/\/+$/, "")
 const proxy = resolveProxy(env)
+// The sign-in window can leave through its own exit, e.g. a fixed clean US node; chats keep
+// using the engine's normal proxy. Empty means the login window follows the normal proxy.
+const loginProxy = String(env.MUSE_WEB_LOGIN_PROXY || "").trim()
+const loginBrowserProxy = loginProxy || proxy
 const fetchImpl = proxiedFetch(proxy)
 const executable = findBrowser(env)
 const attach = String(env.MUSE_WEB_CDP || "").trim()
@@ -93,7 +97,7 @@ const logins = new Logins({
   executable,
   appCacheDir: path.join(dir, "apps"),
   dir: path.join(dir, "login"),
-  proxy,
+  proxy: loginBrowserProxy,
   attach,
   fetchImpl,
   headless: env.MUSE_WEB_LOGIN_HEADLESS === "1", // tests only: a person has to see the sign-in window
@@ -195,6 +199,7 @@ const server = createServer({
   port,
   site,
   attach,
+  loginProxy,
   log,
   onActivity: () => { lastUse = Date.now() },
   readUsage,

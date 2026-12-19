@@ -16,10 +16,10 @@ export function noDesktop(platform = process.platform, env = process.env) {
 }
 
 export class Logins {
-  constructor({ site, executable, appCacheDir, dir, proxy = "", attach = "", fetchImpl = fetch, everyMs = 2000, limitMs = 15 * 60_000, headless = false, onDone }) {
+  constructor({ site, executable, appCacheDir, dir, proxy = "", attach = "", fetchImpl = fetch, everyMs = 2000, limitMs = 15 * 60_000, headless = false, onDone, launcher = launchBrowser }) {
     this.site = site.replace(/\/+$/, "")
     this.host = new URL(this.site).hostname
-    Object.assign(this, { executable, appCacheDir, dir, proxy, attach: String(attach || "").trim(), fetchImpl, everyMs, limitMs, headless, onDone })
+    Object.assign(this, { executable, appCacheDir, dir, proxy, attach: String(attach || "").trim(), fetchImpl, everyMs, limitMs, headless, onDone, launcher })
     this.runs = new Map() // id → {status, step, handle?, expires?, error?, stop?}
   }
 
@@ -148,7 +148,7 @@ export class Logins {
     }
     let opened
     try {
-      opened = await launchBrowser({ executable, profileDir, appCacheDir: this.appCacheDir, headless: this.headless, proxy: this.proxy, url: `${this.site}/` })
+      opened = await this.launcher({ executable, profileDir, appCacheDir: this.appCacheDir, headless: this.headless, proxy: this.proxy, url: `${this.site}/` })
     } catch (err) {
       Object.assign(run, { status: "failed", error: `打不开浏览器: ${err.message}` })
       return id

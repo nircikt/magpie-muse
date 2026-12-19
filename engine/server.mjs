@@ -156,7 +156,7 @@ p{margin:0;opacity:.75}
 </style></head><body><main><h1><span class="dot"></span>${title}</h1><p>${note}</p></main></body></html>`
 }
 
-export function createServer({ muse, logins, store, key, port = 18611, log = () => {}, onActivity = () => {}, onShutdown = () => {}, readUsage = (a, maxAgeMs) => muse.readUsage(a, { maxAgeMs }).catch(() => null), site = muse?.site, video = null, attach = "", heartbeatMs = 10_000, queueMs = envMs("MUSE_WEB_QUEUE_MS", 25_000), earlyHeadersMs = EARLY_HEADERS_MS }) {
+export function createServer({ muse, logins, store, key, port = 18611, log = () => {}, onActivity = () => {}, onShutdown = () => {}, readUsage = (a, maxAgeMs) => muse.readUsage(a, { maxAgeMs }).catch(() => null), site = muse?.site, video = null, attach = "", loginProxy = "", heartbeatMs = 10_000, queueMs = envMs("MUSE_WEB_QUEUE_MS", 25_000), earlyHeadersMs = EARLY_HEADERS_MS }) {
   const busy = new Set()
   // What each conversation last sent, so a client that rewrites its history (regenerate, edit an
   // earlier turn) gets a thread of its own instead of being appended to one that already holds it.
@@ -502,7 +502,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
   const routes = {
     // attach is the debugging address of the fingerprint browser this engine borrowed, if any:
     // the plugin compares it with its own setting to know whether the running engine is the right one.
-    "GET /v1/health": (req, res) => json(res, 200, { ok: true, engine: "muse-web", version: VERSION, accounts: store.count(), ...(attach ? { attach } : {}) }),
+    "GET /v1/health": (req, res) => json(res, 200, { ok: true, engine: "muse-web", version: VERSION, accounts: store.count(), ...(attach ? { attach } : {}), ...(loginProxy ? { loginProxy } : {}) }),
     "GET /v1/models": (req, res) => {
       authorize(req)
       json(res, 200, { object: "list", data: [{ id: MODEL, object: "model", owned_by: "muse.ai" }] })

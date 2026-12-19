@@ -34,11 +34,22 @@ magpie plugin options muse off
 in its own contexts inside it, and never starts or closes a browser of yours. `MUSE_WEB_CDP` sets
 the same thing as an env var; the option wins. Without it, the engine opens its own headless Chrome.
 
+Sign-in can use its own exit while chats keep using the normal proxy:
+
+```powershell
+magpie plugin options muse '{"loginProxy":"http://127.0.0.1:17890"}'
+```
+
+The option (or `MUSE_WEB_LOGIN_PROXY`) is applied only to the browser window opened for sign-in;
+`direct` forces that window to connect directly. It has no effect when `cdp` borrows another
+browser — set that browser's own proxy instead. Changing it restarts the engine; the old accounts
+are kept.
+
 Video is a host tool, `muse_video` (`prompt`, `seconds` 4–30, `aspect`, `job_id`). A render takes
 40–120 s; the tool answers with `job_id` after about 45 s, poll it with the same id. Files land in
 the engine's data directory under `media/`.
 
-Settings (optional env): `MUSE_WEB_HOME`, `MUSE_WEB_ENGINE_PORT` (18611), `MUSE_WEB_PROXY`
+Settings (optional env): `MUSE_WEB_HOME`, `MUSE_WEB_ENGINE_PORT` (18611), `MUSE_WEB_PROXY`, `MUSE_WEB_LOGIN_PROXY`
 (`direct` to ignore), `MUSE_WEB_BROWSER` (`headless` | `hidden` | `show`), `MUSE_WEB_CHROME`,
 `MUSE_WEB_CDP`, `MUSE_WEB_SITE`, `MUSE_WEB_IDLE_MIN` (60), `MUSE_WEB_QUEUE_MS` (25000),
 `MUSE_WEB_VIDEO_TIMEOUT_MS` (360000). Data directory: macOS `~/Library/Application Support/muse-web`,

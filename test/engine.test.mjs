@@ -227,6 +227,27 @@ describe("pure parts", () => {
     assert.equal(noDesktop("darwin", {}), false)
   })
 
+  test("the sign-in window follows its own proxy, not the chat proxy", async () => {
+    let seen = null
+    const dir = path.join(os.tmpdir(), `muse-login-proxy-${process.pid}-${Date.now()}`)
+    const logins = new Logins({
+      site: "https://muse.ai",
+      dir,
+      proxy: "http://127.0.0.1:17890",
+      headless: true,
+      everyMs: 60_000,
+      launcher: async (opts) => {
+        seen = opts
+        return { proc: { on() {} }, close: async () => {}, browser: { send: async () => ({ cookies: [] }) }, port: 1 }
+      },
+    })
+    const id = await logins.start()
+    assert.equal(logins.status(id).status, "pending")
+    assert.equal(seen.proxy, "http://127.0.0.1:17890")
+    assert.equal(seen.url, "https://muse.ai/")
+    logins.stopAll()
+  })
+
   test("redact: credentials do not survive into logs", () => {
     assert.equal(redact("Bearer sk-secret"), "Bearer ***")
     assert.equal(redact("https://x.test/a?token=abc&ok=1"), "https://x.test/a?token=***&ok=1")
@@ -367,6 +388,29 @@ describe("pure parts", () => {
       // An older caller sends no body; the runner keeps the engine's own default.
       assert.equal((await post()).status, 200)
       assert.deepEqual(seen, ["C:\\Edge\\msedge.exe", ""])
+    } finally {
+      server.closeAllConnections?.()
+      await new Promise((r) => server.close(r))
+    }
+  })
+
+  test("health reports the login-only proxy so the plugin restarts an engine whose option changed", async () => {
+    const port = await freePort()
+    const server = createServer({ muse: {}, logins: { start: () => "x", status: () => null }, store: { count: () => 0, get: () => null }, key: "k", port, loginProxy: "http://127.0.0.1:17890" })
+    await new Promise((r) => server.listen(port, "127.0.0.1", r))
+    try {
+      const h = await (await fetch(`http://127.0.0.1:${port}/v1/health`)).json()
+      assert.equal(h.loginProxy, "http://127.0.0.1:17890")
+      const plainPort = await freePort()
+      const plain = createServer({ muse: {}, logins: { start: () => "x", status: () => null }, store: { count: () => 0, get: () => null }, key: "k", port: plainPort })
+      await new Promise((r) => plain.listen(plainPort, "127.0.0.1", r))
+      try {
+        const ph = await (await fetch(`http://127.0.0.1:${plainPort}/v1/health`)).json()
+        assert.equal("loginProxy" in ph, false)
+      } finally {
+        plain.closeAllConnections?.()
+        await new Promise((r) => plain.close(r))
+      }
     } finally {
       server.closeAllConnections?.()
       await new Promise((r) => server.close(r))

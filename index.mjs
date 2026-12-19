@@ -190,6 +190,9 @@ export const MuseWebPlugin = async (_input, options) => {
   // "http://127.0.0.1:9222"): the engine borrows it for sign-in and chat instead of starting
   // its own Chromium, and never closes it. Plugin option "cdp" wins over MUSE_WEB_CDP.
   const attach = String(opt.cdp ?? process.env.MUSE_WEB_CDP ?? "").trim()
+  // Sign-in window only: a separate proxy (e.g. a fixed clean US exit) for the login page; chats
+  // keep the engine's normal proxy. Empty follows the normal proxy. Ignored when cdp is borrowed.
+  const loginProxy = String(opt.loginProxy ?? process.env.MUSE_WEB_LOGIN_PROXY ?? "").trim()
   // An engine named in options or MUSE_WEB_ENGINE is run by someone else; otherwise the plugin runs its own.
   const external = () => Boolean(opt.engine || process.env.MUSE_WEB_ENGINE)
   const engineOrigin = () => checkedOrigin(originFrom(opt.engine || process.env.MUSE_WEB_ENGINE || `http://127.0.0.1:${enginePort()}`))
@@ -206,7 +209,9 @@ export const MuseWebPlugin = async (_input, options) => {
     try {
       const res = await fetch(`${engineOrigin()}/v1/health`, { signal: AbortSignal.timeout(1500) })
       const body = res.ok ? await res.json() : null
-      return body?.engine === "muse-web" ? { version: String(body.version || "?"), attach: String(body.attach || "") } : null
+      return body?.engine === "muse-web"
+        ? { version: String(body.version || "?"), attach: String(body.attach || ""), loginProxy: String(body.loginProxy || "") }
+        : null
     } catch {
       return null
     }
@@ -242,7 +247,7 @@ export const MuseWebPlugin = async (_input, options) => {
     if (!force && Date.now() - checkedAt < 30_000) return Promise.resolve(true)
     starting ??= (async () => {
       const run = await running()
-      if (run && current(run.version) && run.attach === attach) return true
+      if (run && current(run.version) && run.attach === attach && run.loginProxy === loginProxy) return true
       // An engine left from an older plugin version, or one that borrows a different browser,
       // is replaced; same data dir, same accounts.
       if (run) await retire()
@@ -250,7 +255,7 @@ export const MuseWebPlugin = async (_input, options) => {
         detached: true,
         stdio: "ignore",
         windowsHide: true,
-        env: { ...process.env, NODE_USE_ENV_PROXY: "1", MUSE_WEB_PARENT_PID: String(process.pid), MUSE_WEB_CDP: attach },
+        env: { ...process.env, NODE_USE_ENV_PROXY: "1", MUSE_WEB_PARENT_PID: String(process.pid), MUSE_WEB_CDP: attach, MUSE_WEB_LOGIN_PROXY: loginProxy },
       })
       child.on("error", () => {})
       child.unref()
@@ -258,7 +263,7 @@ export const MuseWebPlugin = async (_input, options) => {
       while (Date.now() < end) {
         await sleep(300)
         const now = await running()
-        if (now && current(now.version) && now.attach === attach) return true
+        if (now && current(now.version) && now.attach === attach && now.loginProxy === loginProxy) return true
       }
       return false
     })().then((ok) => {

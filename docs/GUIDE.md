@@ -235,6 +235,7 @@ muse.ai 没有公开上下文上限。按 128K 声明，是为了让客户端在
 | `MUSE_WEB_HOME` | macOS `~/Library/Application Support/muse-web`；Windows `%APPDATA%\muse-web`；Linux `$XDG_DATA_HOME/muse-web`（默认 `~/.local/share/muse-web`） | 数据目录：`accounts.json`、`engine.key`、`engine.log`、`media/` 和浏览器配置都在这里 |
 | `MUSE_WEB_ENGINE_PORT` | `18611` | 引擎监听端口，只绑 `127.0.0.1` |
 | `MUSE_WEB_PROXY` | 未设置时依次用 `https_proxy` 等环境变量、系统代理，都没有就直连 | 代理地址；`direct` 表示强制直连 |
+| `MUSE_WEB_LOGIN_PROXY` | 空（登录窗口跟随 `MUSE_WEB_PROXY`） | 只给登录窗口用的代理，例如固定美国出口 `http://127.0.0.1:17890`；`direct` 表示登录窗口直连。对话仍走原代理。插件选项 `loginProxy` 优先；借指纹浏览器（`cdp`）时由那个浏览器自己的代理决定 |
 | `MUSE_WEB_BROWSER` | `headless` | 对话窗口形态：`headless`、`hidden`（窗口放到屏幕外）、`show` |
 | `MUSE_WEB_CHROME` | 自动查找 Chrome、Edge、Chromium、Brave | 登录和对话默认用的浏览器路径，必须是 Chromium 系；`firefox.exe` 不行。登录时选的浏览器只覆盖那一次登录窗口 |
 | `MUSE_WEB_CDP` | 空 | 指纹浏览器的调试地址，例如 `http://127.0.0.1:9222` 或 `ws://127.0.0.1:9222/devtools/browser/…`。设了之后引擎借它登录和对话，不再启动自己的 Chrome，也不会关掉它；插件选项 `cdp` 优先。见[用指纹浏览器登录](#用指纹浏览器登录可选) |
@@ -266,6 +267,7 @@ muse.ai 没有公开上下文上限。按 128K 声明，是为了让客户端在
 | 首字等了很久，提示虚拟机正在预热 | muse.ai 那边的虚拟机还没就绪，稍后再试 |
 | 卡片上没有百分比 | 虚拟机还在连接，2 分钟后自动重读 |
 | 登录反复不完成，账号数一直是 0 | 默认浏览器里那个页面只是进度。请在另开的 Chromium 窗口里登录，并等引擎确认会话后它自己关掉。看 `engine.log` 有没有 `verify` 或 `warm`；状态页上的错误若是 `/api/session HTTP 403`，是出口地区或代理问题，可试 `MUSE_WEB_PROXY=direct` |
+| 登录页要求绑定借记卡，或登录出口老是漂移 | 用插件选项 `loginProxy`（或 `MUSE_WEB_LOGIN_PROXY`）把**登录窗口**固定到稳定的美国出口，例如 `magpie plugin options muse '{"loginProxy":"http://127.0.0.1:17890"}'`；对话仍走 `MUSE_WEB_PROXY`。`/v1/health` 和 `engine.log` 会显示实际登录代理。若固定出口后仍要求绑卡，那是 Muse 对账号本身的验证要求，换出口不能代替绑卡 |
 | 报「连不上指纹浏览器」 | `MUSE_WEB_CDP` / 选项 `cdp` 指向的浏览器没开、没加 `--remote-debugging-port`，或端口被别的程序占着。用 `curl http://127.0.0.1:9222/json/version` 确认它答应调试请求；`engine.log` 启动行会写 `browser attached …` |
 | 登录失败：「已登录，但账号没有回答测试消息」 | 会话拿到了但对话不通，常见于虚拟机还在预热，稍后重新登录 |
 | 账号一个都没了，日志里有 `accounts.json` 相关字样 | 文件损坏，已备份为 `accounts.json.corrupt-<时间戳>` 并重建空库；重新登录，备份留着排查 |
