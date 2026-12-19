@@ -23,10 +23,11 @@ mkdirSync(dir, { recursive: true })
 const logFile = path.join(dir, "engine.log")
 
 function log(line) {
-  process.stderr.write(line + "\n")
+  const text = /^\d{2}:\d{2}:\d{2}/.test(line) ? line : `${new Date().toTimeString().slice(0, 8)} ${line}`
+  process.stderr.write(text + "\n")
   try {
     if (statSync(logFile, { throwIfNoEntry: false })?.size > 5 << 20) renameSync(logFile, `${logFile}.1`)
-    appendFileSync(logFile, line + "\n")
+    appendFileSync(logFile, text + "\n")
   } catch {}
 }
 
@@ -59,6 +60,9 @@ const mode = ["headless", "hidden", "show"].includes(env.MUSE_WEB_BROWSER) ? env
 const idleMs = (Number(env.MUSE_WEB_IDLE_MIN) || 60) * 60_000
 const prewarm = env.MUSE_WEB_PREWARM !== "0"
 const verifyLogin = env.MUSE_WEB_VERIFY_LOGIN !== "0"
+// How often an idle account's sign-in is renewed over HTTP (/api/session, no browser, no VM wake).
+const renewMinutes = Math.max(1, Math.floor(Number(env.MUSE_WEB_SESSION_RENEW_MIN) || 30))
+const RENEW_EVERY_MS = renewMinutes * 60_000
 // A startup prewarm spends a VM wake per account; only one used or created in the last day gets it.
 const PREWARM_FRESH_MS = 24 * 3600_000
 
@@ -81,7 +85,7 @@ const muse = new Muse({
   proxy,
   attach,
   fetchImpl,
-  onCookies: (id, cookies, exp, vm) => store.update(id, cookies, exp, vm),
+  onCookies: (id, cookies, exp, vm, options) => store.update(id, cookies, exp, vm, options),
   onLost: (why) => log(`${new Date().toTimeString().slice(0, 8)} browser lost (${why}) — a new one starts with the next request`),
 })
 const logins = new Logins({
@@ -93,13 +97,14 @@ const logins = new Logins({
   attach,
   fetchImpl,
   headless: env.MUSE_WEB_LOGIN_HEADLESS === "1", // tests only: a person has to see the sign-in window
-    onDone: async (c, e, label, vm) => {
-      const saved = store.add(c, e, label, vm)
-      // a refusal cached before this sign-in says nothing about the cookies saved now
-      muse.forgetSession(saved.handle)
-      // the account's context still holds the cookies of before
-      if (saved.again) await muse.closeAccount(saved.handle).catch(() => {})
+  onDone: async (c, e, label, vm) => {
+    const saved = store.add(c, e, label, vm)
+    // a refusal cached before this sign-in says nothing about the cookies saved now
+    muse.forgetSession(saved.handle)
+    // the account's context still holds the cookies of before
+    if (saved.again) await muse.closeAccount(saved.handle).catch(() => {})
     woken.set(saved.handle, Date.now())
+    store.markWoken(saved.handle)
     // signing in is use: this account is wanted now, whatever its lastUsed said before
     store.touch(saved.handle)
     if (verifyLogin) {
@@ -196,41 +201,47 @@ const server = createServer({
   onShutdown: () => shutdown("asked to stop"),
 })
 
-// Keep-alive as muse2api 1.6.1 has it: not a heartbeat, but a renewal and VM wake for an
-// account nobody has woken for 6 hours. It is not use: the idle clock below doesn't move.
+// One scheduler for the account's sign-in. Every RENEW_EVERY_MS (default 30 minutes, set by
+// MUSE_WEB_SESSION_RENEW_MIN) each account gets a cheap HTTP /api/session renewal — no browser,
+// no VM wake — which keeps the sign-in fresh and saves rotated cookies. An account nobody has
+// woken for 6 hours gets the fuller keep-alive from muse2api 1.6.1 instead: one renewal that also
+// wakes its VM. Neither counts as use: lastUsed and the idle clock below don't move.
+// The 6-hour timestamp is persisted in accounts.json, so engine restarts no longer postpone the
+// VM keep-alive forever. A refusal is logged once per failure streak, not every 30 minutes.
 const KEEPALIVE_EVERY_MS = 6 * 3600_000
-const woken = new Map(store.handles().map((h) => [h, Date.now()]))
-setInterval(async () => {
-  for (const handle of store.handles()) {
-    const account = store.get(handle)
-    if (!account || Date.now() - (woken.get(handle) || 0) < KEEPALIVE_EVERY_MS) continue
-    woken.set(handle, Date.now())
-    const at = new Date().toTimeString().slice(0, 8)
-    try {
-      const { vmState } = await muse.keepAlive(account)
-      log(`${at} keepalive account=${handle} vm=${vmState || "?"}`)
-    } catch (err) {
-      log(`${at} keepalive account=${handle} failed reason=${redact(err.message)}`)
-    }
-  }
-}, 30 * 60_000).unref()
+const woken = new Map(store.handles().map((h) => [h, store.lastWokenAt(h) || Date.now()]))
+const sessionBad = new Set()
 
-// muse.ai forgets a session nobody renews. The keep-alive above also wakes the VM, so it runs
-// rarely; this one is only the HTTP /api/session call (no browser, no wake) every 30 minutes,
-// which keeps the sign-in fresh and saves the cookies it rotates. An account muse.ai refuses is
-// logged once, and the usage card then says to sign in again.
-async function checkSessions() {
-  for (const handle of store.handles()) {
-    const account = store.get(handle)
-    if (!account) continue
-    try {
+async function checkOne(handle, wakeVm) {
+  const account = store.get(handle)
+  if (!account) return
+  const dueWake = wakeVm && Date.now() - (woken.get(handle) || 0) >= KEEPALIVE_EVERY_MS
+  try {
+    if (dueWake) {
+      woken.set(handle, Date.now())
+      const { vmState } = await muse.keepAlive(account)
+      store.markWoken(handle)
+      log(`keepalive account=${handle} vm=${vmState || "?"}`)
+    } else {
       await muse.sessionState(account, { maxAgeMs: 0 })
-    } catch (err) {
-      log(`${new Date().toTimeString().slice(0, 8)} session account=${handle} failed reason=${redact(err.message)}`)
+    }
+    if (sessionBad.delete(handle)) log(`session account=${handle} ok again`)
+  } catch (err) {
+    if (!sessionBad.has(handle)) {
+      sessionBad.add(handle)
+      log(`session account=${handle} failed reason=${redact(err.message)}`)
     }
   }
 }
-setInterval(checkSessions, 30 * 60_000).unref()
+
+// Two accounts at a time: one slow /api/session must not hold every other account's renewal.
+async function checkSessions({ wakeVm = false } = {}) {
+  const handles = store.handles()
+  for (let i = 0; i < handles.length; i += 2) {
+    await Promise.all(handles.slice(i, i + 2).map((handle) => checkOne(handle, wakeVm)))
+  }
+}
+setInterval(() => checkSessions({ wakeVm: true }), RENEW_EVERY_MS).unref()
 
 // The browser is the heavy part; let it go when nobody has used the engine for a while.
 setInterval(() => {

@@ -717,7 +717,7 @@ describe("engine against a fake muse.ai in a real browser", { skip: executable ?
     assert.equal(fake.state.wakeCalls, wakes)
     assert.match(store.get(good).cookies.hatch_vml, /^renewed/)
     await assert.rejects(muse.sessionState(store.get(meta), { maxAgeMs: 0 }), /认证失败/)
-    // the refusal is kept for a minute: a polled card does not hammer the endpoint
+    // the refusal is kept: a polled card does not hammer the endpoint every minute
     const before = fake.state.sessionCalls
     await assert.rejects(muse.sessionState(store.get(meta)))
     assert.equal(fake.state.sessionCalls, before)

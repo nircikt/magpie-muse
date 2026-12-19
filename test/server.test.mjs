@@ -21,6 +21,9 @@ function makeMuse(chat) {
     usageOf: () => null,
     state: () => ({ ready: false }),
     readUsage: async () => null,
+    sessionState: async () => ({}),
+    refreshAccount: async () => ({ cookies: {}, cookies_exp: {}, vm: "", vmState: "" }),
+    sessionReport: () => ({}),
     site: SITE,
   }
 }
@@ -318,6 +321,36 @@ test("/v1/stats reports the chats answered and the engine's state", async () => 
     assert.equal(typeof res.json?.busy, "number")
     assert.equal(typeof res.json?.version, "string")
     assert.ok(res.json.version.length > 0)
+  })
+})
+
+test("/v1/usage confirms the sign-in even when a fresh meter reading is cached", async () => {
+  let checks = 0
+  const muse = makeMuse()
+  muse.usageOf = () => ({ at: Date.now(), plan: "免费版", windows: [{ name: "每周", used: 12 }] })
+  muse.sessionState = async () => {
+    checks++
+    return { at: Date.now(), vmState: "RUNNING" }
+  }
+  await withServer({ muse }, async (base) => {
+    const res = await request(base, "/v1/usage", { method: "GET" })
+    assert.equal(res.status, 200)
+    assert.equal(checks, 1, "the sign-in is checked on every usage ask, not only when the meters are 30 minutes old")
+    assert.equal(res.json.stale, false)
+    assert.ok(res.json.asOf > 0)
+  })
+})
+
+test("/v1/usage refuses a revoked sign-in even when the meters are still fresh", async () => {
+  const muse = makeMuse()
+  muse.usageOf = () => ({ at: Date.now(), plan: "免费版", windows: [{ name: "每周", used: 12 }] })
+  muse.sessionState = async () => {
+    throw new AuthError("会话认证失败，需要重新登录")
+  }
+  await withServer({ muse }, async (base) => {
+    const res = await request(base, "/v1/usage", { method: "GET" })
+    assert.equal(res.status, 401)
+    assert.equal(res.json?.error?.code, "session_expired")
   })
 })
 

@@ -3,7 +3,7 @@
 import http from "node:http"
 import { createReadStream, statSync } from "node:fs"
 import { randomUUID, timingSafeEqual } from "node:crypto"
-import { AuthError, expiryMs, PromptTooLongError, QuotaError, redact, renewSession } from "./muse.mjs"
+import { AuthError, expiryMs, PromptTooLongError, QuotaError, redact } from "./muse.mjs"
 import { buildPrompt, PromptError } from "./prompt.mjs"
 import { functions, parseToolCalls, stripLabels, TOOLS_REMINDER, toolChoiceRequired, toolsPrompt } from "./tools.mjs"
 
@@ -429,8 +429,8 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
     const acct = account(req)
     meta.account = acct.id
     try {
-      const renewed = await renewSession(site, acct.cookies, acct.cookies_exp, { fetchImpl: muse.fetchImpl, wakeVm: false })
-      store.update(acct.id, renewed.cookies, renewed.cookies_exp)
+      // Renew, cache the verdict, and write the rotated cookies into any open chat context too.
+      const renewed = await muse.refreshAccount(acct)
       json(res, 200, { expires: expiryMs(renewed.cookies_exp) })
     } catch (err) {
       if (err instanceof AuthError) throw new HttpError(401, err.message, "session_expired")
@@ -536,15 +536,14 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
       meta.account = acct.id
       let u = muse.usageOf(acct.id)
       const { ready } = muse.state(acct.id)
-      const stale = !u || Date.now() - u.at > USAGE_STALE_MS
       // A session muse.ai has forgotten must not be shown as an idle account with old meters:
-      // ask over HTTP first (cheap, wakes no VM), so the card says "sign in again" instead.
-      if (stale) {
-        try {
-          await muse.sessionState(acct)
-        } catch (err) {
-          if (err instanceof AuthError) throw new HttpError(401, err.message, "session_expired")
-        }
+      // confirm the sign-in over HTTP on every ask. sessionState caches a success for a minute and
+      // a refusal for five, and wakes no VM, so a polled card is cheap and an account revoked
+      // between two meter readings stops showing "kept" at the next poll, not 30 minutes later.
+      try {
+        await muse.sessionState(acct)
+      } catch (err) {
+        if (err instanceof AuthError) throw new HttpError(401, err.message, "session_expired")
       }
       if (ready && !busy.has(acct.id) && (!u || Date.now() - u.at > USAGE_STALE_MS)) {
         const reading = readUsage(acct, USAGE_STALE_MS)
@@ -562,11 +561,13 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
       }
       const status = busy.has(acct.id) ? "正在回答" : ready ? "已就绪" : "闲置，下一条约需 30 秒唤醒"
       const expires = expiryMs(acct.cookies_exp)
+      const stale = !u || Date.now() - u.at > USAGE_STALE_MS
       json(res, 200, {
         plan: `${u?.plan || "muse.ai"} · ${status}`,
         windows: u?.windows || [],
         // a reading older than USAGE_STALE_MS is answered as it is, and says so
-        stale: !u || Date.now() - u.at > USAGE_STALE_MS,
+        stale,
+        asOf: u?.at || 0,
         ...(acct.label ? { user: acct.label } : {}),
         ...(expires ? { until: new Date(expires).toISOString() } : {}),
       })
@@ -597,6 +598,7 @@ export function createServer({ muse, logins, store, key, port = 18611, log = () 
         failures: stats.failures,
         queueTimeouts: stats.queueTimeouts,
         lastError: stats.lastError,
+        sessions: muse.sessionReport?.() || {},
       })
     },
     "POST /v1/video": async (req, res, meta) => {

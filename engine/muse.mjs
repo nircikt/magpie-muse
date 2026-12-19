@@ -142,6 +142,25 @@ export async function renewSession(site, cookies, expires, { fetchImpl = fetch, 
   }
 }
 
+// Wakes the account's VM with the cookies a just-renewed session returned. A 200 only means
+// muse.ai took the request; whether the VM is up is read from /api/session afterwards.
+async function wakeMuseVm(site, cookies, vm, fetchImpl) {
+  try {
+    await fetchImpl(`${site}/api/hatch/vm/wake`, {
+      method: "POST",
+      headers: {
+        "user-agent": UA,
+        origin: site,
+        referer: `${site}/thread/new`,
+        cookie: cookieHeader(cookies),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ vm_id: vm, retry_count: 0, connect_attempt_id: randomUUID() }),
+      signal: AbortSignal.timeout(8000),
+    })
+  } catch {}
+}
+
 // Settings → General → Usage, as the page draws it. Each meter is a progressbar whose
 // aria-label names it and whose aria-valuenow is the percent used; the row beside it says when
 // it resets or that it never expires, and what is left. Read by structure, not by language.
@@ -411,7 +430,10 @@ export function settle(sent, txt, final = false) {
 
 const USAGE_RETRY_MS = 2 * 60_000
 // A polling card asks for usage often; one sign-in check a minute is enough to notice a refusal.
-const SESSION_CHECK_MS = 60_000
+const SESSION_OK_MS = 60_000
+// Once muse.ai has refused the stored cookies, only a new sign-in (or a forced check) can change
+// that. A longer negative cache keeps a polled card from knocking on a closed door every minute.
+const SESSION_REFUSED_MS = 5 * 60_000
 const VERIFY = "\u0000verify"
 const VERIFY_PROMPT = "这是一条连通测试，请只回复：OK"
 
@@ -464,6 +486,14 @@ export class Muse {
     // still running, so a polled card and the keep-alive never ask muse.ai twice at once
     this.session = new Map()
     this.sessionChecking = new Map()
+    // account id → the one /api/session renewal in flight for it (shared by the session check,
+    // a chat's renewal and keep-alive), so concurrent callers never rotate each other's cookies
+    this.renewals = new Map()
+    // Bumped when a new sign-in replaces the cookies; results computed with older cookies are
+    // discarded instead of overwriting the new session's caches or stored cookies.
+    this.epochs = new Map()
+    // account id → {lastOkAt, lastRenewAt, lastErrorAt, lastError} for /v1/stats and diagnosis
+    this.sessionInfo = new Map()
     this.started = null
   }
 
@@ -471,37 +501,153 @@ export class Muse {
     return this.usage.get(accountId) || null
   }
 
+  epoch(accountId) {
+    return this.epochs.get(accountId) || 0
+  }
+
+  noteSession(accountId, patch) {
+    this.sessionInfo.set(accountId, { ...(this.sessionInfo.get(accountId) || {}), ...patch })
+  }
+
+  // Writes renewed cookies into an open chat context. No context, or no browser yet, means there
+  // is nothing to keep in step; a polled card must not start a browser just to refresh cookies.
+  async syncContext(accountId, cookies, exp) {
+    if (!this.started) return
+    const a = this.accounts.get(accountId)
+    if (!a?.contextId) return
+    try {
+      const { browser } = await this.started
+      if (!browser || !a.contextId) return
+      await this.setCookies(browser, a.contextId, cookies, exp)
+    } catch {}
+  }
+
+  // One account's sign-in health for /v1/stats: no cookies, only times and the last error.
+  sessionInfoOf(accountId) {
+    const had = this.session.get(accountId)
+    return {
+      ...(this.sessionInfo.get(accountId) || {}),
+      ...(had ? { cached: had.err ? "refused" : "ok", checkedAt: had.at } : { cached: "unknown", checkedAt: 0 }),
+    }
+  }
+
+  sessionReport() {
+    const out = {}
+    for (const id of new Set([...this.accounts.keys(), ...this.sessionInfo.keys(), ...this.session.keys()])) out[id] = this.sessionInfoOf(id)
+    return out
+  }
+
+  // The only place that calls /api/session for an account. Callers with the same account share
+  // one request, so cookie rotation happens once. A caller that needs the VM woken (opening a
+  // chat) marks the shared flight as wanting a wake; the wake request goes out after the one
+  // /api/session response, inside the same flight, so no second renewal is made.
+  // Cookies are persisted here without touching lastUsed: keeping a session alive is not use.
+  // A successful or failed renewal is annotated with this account's cookie epoch; a result that
+  // arrives after a new sign-in bumped it is thrown away.
+  renewAccount(account, { wakeVm = false } = {}) {
+    const id = account.id
+    const had = this.renewals.get(id)
+    if (had) {
+      if (wakeVm) had.wantWake = true
+      return had.promise
+    }
+    const epoch = this.epoch(id)
+    const entry = { wantWake: wakeVm, promise: null }
+    entry.promise = (async () => {
+      try {
+        const r = await renewSession(this.site, account.cookies, account.cookies_exp, { fetchImpl: this.fetchImpl, wakeVm: false })
+        if (this.epoch(id) !== epoch) throw new GenerationError("会话已更新，请重试")
+        this.onCookies(id, r.cookies, r.cookies_exp, r.vm, { touch: false })
+        const now = Date.now()
+        this.noteSession(id, { lastOkAt: now, lastRenewAt: now, lastError: "" })
+        await this.syncContext(id, r.cookies, r.cookies_exp)
+        if (entry.wantWake && r.vm && r.vmState !== "DISABLED") await wakeMuseVm(this.site, r.cookies, r.vm, this.fetchImpl)
+        return r
+      } catch (err) {
+        if (this.epoch(id) !== epoch) throw new GenerationError("会话已更新，请重试")
+        if (err.cookies) this.onCookies(id, err.cookies, err.cookies_exp, err.vm, { touch: false })
+        this.noteSession(id, { lastErrorAt: Date.now(), lastError: redact(err.message || String(err)) })
+        throw err
+      }
+    })()
+    this.renewals.set(id, entry)
+    entry.promise
+      .finally(() => {
+        if (this.renewals.get(id) === entry) this.renewals.delete(id)
+      })
+      .catch(() => {})
+    return entry.promise
+  }
+
   // A cheap test of the stored sign-in over HTTP: /api/session answers 401 once muse.ai has
   // forgotten the session, and rotates its cookies on a success. No browser, no VM wake, so it
   // is safe to run while the account is idle: that is what keeps the card honest and the
-  // sign-in alive between chats. Cache: maxAgeMs. A network error is not a refusal.
-  sessionState(account, { maxAgeMs = SESSION_CHECK_MS } = {}) {
-    const had = this.session.get(account.id)
-    if (had && Date.now() - had.at < maxAgeMs) {
+  // sign-in alive between chats. A refusal is cached longer than a success. A network error is
+  // not a refusal and is not cached as one.
+  sessionState(account, { maxAgeMs } = {}) {
+    const id = account.id
+    const had = this.session.get(id)
+    const ttl = maxAgeMs === undefined ? (had?.err ? SESSION_REFUSED_MS : SESSION_OK_MS) : maxAgeMs
+    if (had && Date.now() - had.at < ttl) {
       if (had.err) return Promise.reject(had.err)
       return Promise.resolve(had)
     }
-    const running = this.sessionChecking.get(account.id)
+    const running = this.sessionChecking.get(id)
     if (running) return running
-    const run = renewSession(this.site, account.cookies, account.cookies_exp, { fetchImpl: this.fetchImpl, wakeVm: false })
+    const epoch = this.epoch(id)
+    const run = this.renewAccount(account, { wakeVm: false })
       .then((r) => {
-        this.onCookies(account.id, r.cookies, r.cookies_exp, r.vm)
+        if (this.epoch(id) !== epoch) throw new GenerationError("会话已更新，请重试")
         const ok = { at: Date.now(), vm: r.vm, vmState: r.vmState }
-        this.session.set(account.id, ok)
+        this.session.set(id, ok)
         return ok
       })
       .catch((err) => {
-        if (err instanceof AuthError) this.session.set(account.id, { at: Date.now(), err })
+        if (this.epoch(id) !== epoch) throw new GenerationError("会话已更新，请重试")
+        if (err instanceof AuthError) this.session.set(id, { at: Date.now(), err })
         throw err
       })
-      .finally(() => this.sessionChecking.delete(account.id))
-    this.sessionChecking.set(account.id, run)
+      .finally(() => {
+        if (this.sessionChecking.get(id) === run) this.sessionChecking.delete(id)
+      })
+    this.sessionChecking.set(id, run)
     return run
   }
 
-  // After a new sign-in the old verdict says nothing about the cookies now stored.
+  // Magpie's scheduled refresh: renew now, update the cheap-check cache and, when a chat context
+  // is open, write the rotated cookies into it so the page and the store never disagree.
+  async refreshAccount(account) {
+    const id = account.id
+    const epoch = this.epoch(id)
+    const r = await this.renewAccount(account, { wakeVm: false })
+    if (this.epoch(id) !== epoch) throw new GenerationError("会话已更新，请重试")
+    const now = Date.now()
+    this.session.set(id, { at: now, vm: r.vm, vmState: r.vmState })
+    const a = this.accounts.get(id)
+    if (a) {
+      a.dead = null
+      a.lastRenew = now
+    }
+    return r
+  }
+
+  // After a new sign-in everything learned with the old cookies says nothing about the new ones:
+  // cached verdicts, meters, failure marks, in-flight renewals and a pending dead flag all go.
   forgetSession(accountId) {
+    this.epochs.set(accountId, this.epoch(accountId) + 1)
     this.session.delete(accountId)
+    this.sessionChecking.delete(accountId)
+    this.renewals.delete(accountId)
+    this.usage.delete(accountId)
+    this.usageFailed.delete(accountId)
+    this.reading.delete(accountId)
+    this.sessionInfo.delete(accountId)
+    const a = this.accounts.get(accountId)
+    if (a) {
+      a.dead = null
+      a.lastRenew = 0
+      a.renewing = null
+    }
   }
 
   // Reads the account's usage in a throwaway tab of its context, once at a time. Never starts
@@ -513,16 +659,21 @@ export class Muse {
     if (!this.started || !a?.contextId) return Promise.resolve(had || null)
     if (this.reading.has(account.id)) return this.reading.get(account.id)
     if (Date.now() - (this.usageFailed.get(account.id) || 0) < USAGE_RETRY_MS) return Promise.resolve(had || null)
-    const run = this.openUsage(a).then((meters) => {
+    const epoch = this.epoch(account.id)
+    let run
+    run = this.openUsage(a).then((meters) => {
+      if (this.epoch(account.id) !== epoch) return null
       if (!meters.length) throw new GenerationError("设置页的使用情况没有加载出来（账号的虚拟机可能还在预热）")
       const got = { at: Date.now(), ...usageCard(meters) }
       this.usage.set(account.id, got)
       this.usageFailed.delete(account.id)
       return got
     }).catch((err) => {
-      this.usageFailed.set(account.id, Date.now())
+      if (this.epoch(account.id) === epoch) this.usageFailed.set(account.id, Date.now())
       throw err
-    }).finally(() => this.reading.delete(account.id))
+    }).finally(() => {
+      if (this.reading.get(account.id) === run) this.reading.delete(account.id)
+    })
     this.reading.set(account.id, run)
     return run
   }
@@ -723,25 +874,28 @@ export class Muse {
   // Renews cookies and writes them into the context when it already exists.
   // closeOnAuth: a first open closes the context at once; a refresh beside a live chat only marks it.
   async renewCookies(account, a, browser, cookies, exp, { closeOnAuth = true } = {}) {
+    const id = account.id
+    const epoch = this.epoch(id)
     try {
-      const r = await renewSession(this.site, cookies, exp, { fetchImpl: this.fetchImpl })
+      // The shared renewal already persisted the rotated cookies without marking the account used.
+      // A chat that needed this renewal is use, so stamp lastUsed now as well.
+      const r = await this.renewAccount(account, { wakeVm: true })
+      if (this.epoch(id) !== epoch) return { cookies: r.cookies, exp: r.cookies_exp }
       a.lastRenew = Date.now()
-      this.onCookies(account.id, r.cookies, r.cookies_exp, r.vm)
-      if (a.contextId) await this.setCookies(browser, a.contextId, r.cookies, r.cookies_exp)
+      this.onCookies(id, r.cookies, r.cookies_exp, r.vm, { touch: true })
       return { cookies: r.cookies, exp: r.cookies_exp }
     } catch (err) {
+      // A new sign-in replaced these cookies while the request was in flight: leave its state alone.
+      if (this.epoch(id) !== epoch) return { cookies: err?.cookies || cookies, exp: err?.cookies_exp || exp }
       // Persist cookies Muse rotated even in a refusal: the next page load must not reuse
-      // credentials the upstream has just revoked (muse2api v1.6.11).
-      if (err.cookies) {
-        this.onCookies(account.id, err.cookies, err.cookies_exp, err.vm)
-        if (a.contextId) await this.setCookies(browser, a.contextId, err.cookies, err.cookies_exp).catch(() => {})
-      }
+      // credentials the upstream has just revoked (muse2api v1.6.11). renewAccount already did.
+      if (err?.cookies && a.contextId) await this.setCookies(browser, a.contextId, err.cookies, err.cookies_exp).catch(() => {})
       if (err instanceof AuthError) {
         if (!closeOnAuth) a.dead = err
-        else await this.closeAccount(account.id)
+        else await this.closeAccount(id)
         if (closeOnAuth) throw err
       }
-      return { cookies: err.cookies || cookies, exp: err.cookies_exp || exp }
+      return { cookies: err?.cookies || cookies, exp: err?.cookies_exp || exp }
     }
   }
 
@@ -957,12 +1111,17 @@ export class Muse {
   // only means muse.ai took the request (muse2api 1.6.1): the session is read again for the
   // VM's state, RUNNING being the only proof it is up.
   async keepAlive(account) {
-    const r = await renewSession(this.site, account.cookies, account.cookies_exp, { fetchImpl: this.fetchImpl })
-    this.onCookies(account.id, r.cookies, r.cookies_exp, r.vm)
+    // Shared single-flight renewal; it persists the rotated cookies without touching lastUsed.
+    const r = await this.renewAccount(account, { wakeVm: true })
     let vmState = r.vmState
     if (r.vm && vmState !== "RUNNING") {
       await sleep(3000)
-      vmState = (await renewSession(this.site, r.cookies, r.cookies_exp, { fetchImpl: this.fetchImpl, wakeVm: false }).catch(() => null))?.vmState || vmState
+      const epoch = this.epoch(account.id)
+      const again = await renewSession(this.site, r.cookies, r.cookies_exp, { fetchImpl: this.fetchImpl, wakeVm: false }).catch(() => null)
+      if (again && this.epoch(account.id) === epoch) {
+        this.onCookies(account.id, again.cookies, again.cookies_exp, again.vm, { touch: false })
+        vmState = again.vmState || vmState
+      }
     }
     return { vmState }
   }

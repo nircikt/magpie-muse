@@ -19,8 +19,9 @@ const STALE_MS = 30 * DAY
 // "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" → "/Applications/Google Chrome.app"
 export function appBundle(executable) {
   const file = String(executable || "")
-  const marker = `${path.sep}Contents${path.sep}MacOS${path.sep}`
-  const at = file.indexOf(marker)
+  // Accept either separator: the helper is pure string work and is tested with macOS paths on
+  // every platform, including Windows where path.sep is a backslash.
+  const at = file.search(/[\\/]Contents[\\/]MacOS[\\/]/)
   if (at < 0) return null
   const bundle = file.slice(0, at)
   return bundle.endsWith(".app") ? bundle : null

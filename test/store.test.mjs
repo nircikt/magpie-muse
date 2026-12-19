@@ -98,3 +98,53 @@ test("the file is versioned, and a new Store reads back the same accounts", () =
     assert.deepEqual(reopened.get(handle), store.get(handle))
   }
 })
+
+test("a background renewal updates cookies without marking the account as used", async () => {
+  const file = fileIn()
+  const store = new Store(file)
+  const account = store.add({ sid: "a" }, { sid: 1 }, "Alice")
+  const before = JSON.parse(readFileSync(file, "utf8")).accounts[account.handle].lastUsed
+  await sleep(5)
+
+  // What sessionState / keep-alive do after /api/session rotates a cookie.
+  assert.equal(store.update(account.handle, { sid: "a2" }, { sid: 2 }, "", { touch: false }), true)
+  const after = JSON.parse(readFileSync(file, "utf8")).accounts[account.handle]
+  assert.deepEqual(after.cookies, { sid: "a2" })
+  assert.equal(after.lastUsed, before, "an automatic renewal is not use")
+
+  // The same cookies again change nothing and write nothing.
+  const text = readFileSync(file, "utf8")
+  assert.equal(store.update(account.handle, { sid: "a2" }, { sid: 2 }, "", { touch: false }), false)
+  assert.equal(readFileSync(file, "utf8"), text)
+
+  // Real use still moves lastUsed and keeps the renewed cookies.
+  store.update(account.handle, { sid: "a2" }, { sid: 2 })
+  assert.ok(JSON.parse(readFileSync(file, "utf8")).accounts[account.handle].lastUsed > before)
+  assert.deepEqual(store.get(account.handle).cookies, { sid: "a2" })
+})
+
+test("a named account signing in again with a new VM reuses its handle and updates the VM", () => {
+  const file = fileIn()
+  const store = new Store(file)
+  const first = store.add({ sid: "old" }, {}, "alice@example.com", "vm-1")
+  const again = store.add({ sid: "new" }, {}, "alice@example.com", "vm-2")
+  assert.equal(again.handle, first.handle)
+  assert.equal(again.again, true)
+  assert.equal(store.count(), 1)
+  assert.equal(store.accounts[first.handle].vm, "vm-2")
+  assert.deepEqual(store.get(first.handle).cookies, { sid: "new" })
+  // A generated sign-in time is not an identity.
+  const one = store.add({ sid: "one" }, {}, "", "vm-a")
+  const two = store.add({ sid: "two" }, {}, "", "vm-b")
+  assert.notEqual(one.handle, two.handle)
+})
+
+test("the VM keep-alive time survives a restart", () => {
+  const file = fileIn()
+  const store = new Store(file)
+  const account = store.add({ sid: "a" }, {}, "Alice", "vm-1")
+  assert.equal(store.lastWokenAt(account.handle), store.accounts[account.handle].created)
+  store.markWoken(account.handle, 123456)
+  const reopened = new Store(file)
+  assert.equal(reopened.lastWokenAt(account.handle), 123456)
+})

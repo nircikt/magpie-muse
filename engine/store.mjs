@@ -1,4 +1,4 @@
-// Accounts kept by the engine: handle → {cookies, cookies_exp, label, created, lastUsed, vm}.
+// Accounts kept by the engine: handle → {cookies, cookies_exp, label, created, lastUsed, lastWoken, vm}.
 // Cookies never leave this file except into that account's own browser context and muse.ai requests.
 import { copyFileSync, existsSync, readFileSync, renameSync } from "node:fs"
 import { randomBytes } from "node:crypto"
@@ -70,6 +70,21 @@ export class Store {
     return Number(item?.lastUsed || item?.created) || 0
   }
 
+  // When this account's VM was last renewed on purpose; survives engine restarts so the 6-hour
+  // keep-alive is not postponed forever by every restart.
+  lastWokenAt(handle) {
+    const item = this.accounts[handle]
+    return Number(item?.lastWoken) || 0
+  }
+
+  markWoken(handle, at = Date.now()) {
+    const item = this.accounts[handle]
+    if (!item) return false
+    this.accounts[handle] = { ...item, lastWoken: at }
+    this.save()
+    return true
+  }
+
   save() {
     if (this.readonly) return
     writePrivate(this.file, JSON.stringify({ schema: SCHEMA, accounts: this.accounts }, null, 2) + "\n")
@@ -79,9 +94,22 @@ export class Store {
   // vm: muse.ai's id for the account's VM, one per account. Signing in again to an account
   // already here renews that one, under its handle and name, rather than adding another.
   add(cookies, exp, label = "", vm = "") {
-    const known = vm && Object.keys(this.accounts).find((h) => this.accounts[h].vm === vm)
+    const named = typeof label === "string" ? label.trim() : ""
+    // A label that ends in 登录 is the engine's own fallback (a sign-in time), not an identity:
+    // two different accounts can share a minute. A display name is not unique either, so only an
+    // email address is treated as the account; anything else needs the VM id to match.
+    const namedAccount = named.includes("@") && !named.endsWith("登录") ? named : ""
+    const known =
+      (vm && Object.keys(this.accounts).find((h) => this.accounts[h].vm === vm)) ||
+      (namedAccount && Object.keys(this.accounts).find((h) => this.accounts[h].label === namedAccount))
     if (known) {
-      this.accounts[known] = { ...this.accounts[known], cookies, cookies_exp: exp || {}, lastUsed: Date.now() }
+      this.accounts[known] = {
+        ...this.accounts[known],
+        cookies,
+        cookies_exp: exp || {},
+        lastUsed: Date.now(),
+        ...(vm ? { vm } : {}),
+      }
       this.save()
       return { handle: known, expires: expiryMs(exp), label: this.accounts[known].label, again: true }
     }
@@ -89,15 +117,36 @@ export class Store {
     const created = Date.now()
     const name = label || `muse.ai ${new Date(created).toLocaleString("sv-SE").slice(0, 16)} 登录`
     // lastUsed starts at created: an account nobody has used yet is still new, not idle.
-    this.accounts[handle] = { cookies, cookies_exp: exp || {}, label: name, created, lastUsed: created, ...(vm ? { vm } : {}) }
+    this.accounts[handle] = {
+      cookies,
+      cookies_exp: exp || {},
+      label: name,
+      created,
+      lastUsed: created,
+      lastWoken: created,
+      ...(vm ? { vm } : {}),
+    }
     this.save()
     return { handle, expires: expiryMs(exp), label: name }
   }
 
-  update(handle, cookies, exp, vm = "") {
-    if (!this.accounts[handle]) return
-    this.accounts[handle] = { ...this.accounts[handle], cookies, cookies_exp: exp || {}, lastUsed: Date.now(), ...(vm ? { vm } : {}) }
+  // touch: only real use (a chat, a viewing of the meters) moves lastUsed. Background renewals
+  // pass false: a session kept alive overnight is not an account the person used overnight.
+  update(handle, cookies, exp, vm = "", { touch = true } = {}) {
+    const prev = this.accounts[handle]
+    if (!prev) return false
+    const same = (a, b) => JSON.stringify(a || {}) === JSON.stringify(b || {})
+    const nextExp = exp || {}
+    if (!touch && same(prev.cookies, cookies) && same(prev.cookies_exp, nextExp) && (!vm || prev.vm === vm)) return false
+    this.accounts[handle] = {
+      ...prev,
+      cookies,
+      cookies_exp: nextExp,
+      ...(vm ? { vm } : {}),
+      ...(touch ? { lastUsed: Date.now() } : {}),
+    }
     this.save()
+    return true
   }
 
   // Use, as opposed to a keep-alive: the startup prewarm wakes only accounts touched in the last

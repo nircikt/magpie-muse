@@ -411,9 +411,16 @@ export const MuseWebPlugin = async (_input, options) => {
           ...(text(body.until) ? { until: text(body.until) } : {}),
         }
         const windows = structured(body.windows)
-        if (windows.length) return { ...card, windows, signIn: "kept" }
+        const asOf = Number.isFinite(body.asOf) && body.asOf > 0 ? body.asOf : 0
+        const stale = body.stale === true
+        // A cached reading is still shown when its VM cannot be read right now, but it says since
+        // when: meters without a time read like live numbers.
+        if (stale && card.plan && asOf) {
+          card.plan = `${card.plan} · 额度读于 ${new Date(asOf).toLocaleTimeString("sv-SE", { hour12: false })}`
+        }
+        const freshness = { ...(asOf ? { asOf } : {}), ...(stale ? { stale: true } : {}) }
         // No quota to show is not an error when the engine described the account.
-        if (card.plan) return { ...card, windows: [], signIn: "kept" }
+        if (windows.length || card.plan) return { ...card, windows, ...freshness, signIn: "kept" }
         return { error: text(body.error) || "no structured quota" }
       },
       async loader(getAuth) {
